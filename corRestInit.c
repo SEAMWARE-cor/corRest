@@ -112,6 +112,7 @@ static void servicePrepare(CorRestService* serviceP, CorRestServiceSimplified* s
   serviceP->supportedParams  = simpleP->supportedParams;
   serviceP->ldOp             = simpleP->ldOp;
   serviceP->options          = simpleP->options;   // author-declared features; init hook adds wildcard bits below
+  serviceP->problemRender    = simpleP->problemRender;
   serviceP->wildcards        = 0;
   serviceP->greedy           = false;
 
@@ -740,6 +741,15 @@ void corRestProcessRequest(void)
   // `status` SHOULD carry the HTTP status code — clients (e.g. the ETSI
   // testsuite's `${response.json()['errors'][0]['error']['status']}`
   // accessor) rely on it.
+  //
+  // A service with an error format of its own (an API plugin speaking another API - NGSIv2's
+  // {"error", "description"}) builds the body itself, from the same problem* fields - also for an
+  // error raised before its routine ran (an unknown URL parameter, a refused Accept). An error with
+  // no service (an unknown path) is ProblemDetails.
+  //
+  if ((corRest.out.problemType != NULL) && (corRest.out.responseTree == NULL) && (corRest.serviceP != NULL) && (corRest.serviceP->problemRender != NULL))
+    corRest.serviceP->problemRender();
+
   if (corRest.out.problemType != NULL && corRest.out.responseTree == NULL)
   {
     corRest.out.responseTree = corTreeObject(corRest.kallocP, NULL);
