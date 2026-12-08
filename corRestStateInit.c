@@ -89,6 +89,7 @@ void corRestStateInit(void* connection, const char* url, const char* method)
   corRest.in.uriParamCount = 0;
   corRest.in.uriParamSize  = COR_REST_INITIAL_KV_SLOTS;
   corRest.in.uriParamMask  = 0;
+  corRest.in.uriExtParamMask = 0;
 
   // Initialize HTTP header dynamic array (starts with inline slots)
   corRest.in.httpHeaderV     = corRest.in.httpHeaders;

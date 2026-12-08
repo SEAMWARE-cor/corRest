@@ -70,7 +70,8 @@ typedef struct CorRestIn
   CorRestKeyValue* uriParamV;
   int             uriParamCount;
   int             uriParamSize;
-  uint64_t        uriParamMask;   // OR of all received URI params' registry bits ("was X given?")
+  uint64_t        uriParamMask;     // OR of all received URI params' registry bits ("was X given?")
+  uint64_t        uriExtParamMask;  // the same for the params of the extension field (corRestParamExtAdd)
 
   // HTTP headers (dynamic array, inline for small counts)
   CorRestKeyValue  httpHeaders[COR_REST_INITIAL_KV_SLOTS];

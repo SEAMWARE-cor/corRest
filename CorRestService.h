@@ -30,7 +30,8 @@ typedef bool (*CorRestServiceRoutine)(void);
 //
 // CorRestParam - URL parameter definition for hash-table registration
 //
-// Each entry maps a parameter name to a bit in a uint64_t bitmask.
+// Each entry maps a parameter name to a bit in a uint64_t bitmask - NGSI-LD's (corRestParamAdd) or the extension
+// field's (corRestParamExtAdd), two different 64.
 // The registry array is terminated by { NULL, 0 }.
 //
 typedef struct CorRestParam
@@ -95,6 +96,7 @@ typedef struct CorRestServiceSimplified
   CorRestServiceOptions     options;         // author-declared service features (wildcard bits added at init)
   void                    (*problemRender)(void);  // builds the error body from corRest.out.problem* - NULL: RFC 9457 ProblemDetails
   void                    (*paramHook)(const char* name, const char* value);  // the service's own URL-parameter hook - NULL: the global one (corRestParamHookF)
+  uint64_t                 supportedExtParams;  // the accepted URL parameters of the extension field (corRestParamExtAdd) - not NGSI-LD's
 } CorRestServiceSimplified;
 
 
@@ -116,6 +118,7 @@ typedef struct CorRestService
   CorRestServiceOptions   options;                      // author features + init-hook wildcard bits (see CorRestServiceOptions)
   void                  (*problemRender)(void);        // the service's own error body (copied from CorRestServiceSimplified), NULL = ProblemDetails
   void                  (*paramHook)(const char* name, const char* value);  // the service's own URL-parameter hook (copied), NULL = the global one
+  uint64_t               supportedExtParams;           // bitmask of accepted URL parameters of the extension field (copied)
   int                    wildcards;                    // 0, 1, or 2+
   bool                   greedy;                       // true if last wildcard is ** (matches multiple components)
   int                    charsBeforeFirstWildcard;     // length of fixed prefix before first '*'

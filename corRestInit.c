@@ -114,6 +114,7 @@ static void servicePrepare(CorRestService* serviceP, CorRestServiceSimplified* s
   serviceP->options          = simpleP->options;   // author-declared features; init hook adds wildcard bits below
   serviceP->problemRender    = simpleP->problemRender;
   serviceP->paramHook        = simpleP->paramHook;
+  serviceP->supportedExtParams = simpleP->supportedExtParams;
   serviceP->wildcards        = 0;
   serviceP->greedy           = false;
 
@@ -255,6 +256,7 @@ void corRestUriParamAdd(char* name, char* value)
   corRest.in.uriParamV[corRest.in.uriParamCount].key   = name;
   corRest.in.uriParamV[corRest.in.uriParamCount].value  = value;
   corRest.in.uriParamV[corRest.in.uriParamCount].bit    = 0;   // resolved in the allowlist pass
+  corRest.in.uriParamV[corRest.in.uriParamCount].extBit = 0;
   corRest.in.uriParamCount++;
 }
 
@@ -623,14 +625,26 @@ void corRestProcessRequest(void)
   {
     for (int i = 0; i < corRest.in.uriParamCount; i++)
     {
-      uint64_t bit = corRestParamLookup(corRest.in.uriParamV[i].key);
+      bool     ext;
+      uint64_t bit = corRestParamLookup(corRest.in.uriParamV[i].key, &ext);
 
       // Resolve the param's bit once, here: carry it on the entry and OR it into
       // the request-wide mask, so downstream code tests params by bit, not name.
-      corRest.in.uriParamV[i].bit = bit;
-      corRest.in.uriParamMask    |= bit;
+      // NGSI-LD's params and the others (the extension field) are two different 64 bits.
+      if (ext == false)
+      {
+        corRest.in.uriParamV[i].bit = bit;
+        corRest.in.uriParamMask    |= bit;
+      }
+      else
+      {
+        corRest.in.uriParamV[i].extBit = bit;
+        corRest.in.uriExtParamMask    |= bit;
+      }
 
-      if (bit == 0 || (bit & corRest.serviceP->supportedParams) == 0)
+      uint64_t supported = (ext == false)? corRest.serviceP->supportedParams : corRest.serviceP->supportedExtParams;
+
+      if (bit == 0 || (bit & supported) == 0)
       {
         // § 6.3.20: an unknown query parameter is an InvalidRequest, not
         // BadRequestData (which the spec reserves for semantic errors in
@@ -1637,7 +1651,8 @@ static int routesBuild(CorRestServiceVector* routeV, CorRestServiceSimplified se
       // checked here, the request itself checks them. 0 refused every preflight of a URL with a query (a
       // browser's batch upsert ?options=replace, a GET with type=...) - 400, and the browser never sent the
       // request (corHome, 11-09).
-      optService.supportedParams = ~(uint64_t)0;
+      optService.supportedParams    = ~(uint64_t)0;
+      optService.supportedExtParams = ~(uint64_t)0;
 
       servicePrepare(&optSv->serviceV[optSv->services], &optService);
       optSv->services++;
