@@ -94,6 +94,7 @@ typedef struct CorRestServiceSimplified
   CorRestServiceRoutine     payloadCheck;    // optional body validator, run before serviceRoutine — NULL for none
   CorRestServiceOptions     options;         // author-declared service features (wildcard bits added at init)
   void                    (*problemRender)(void);  // builds the error body from corRest.out.problem* - NULL: RFC 9457 ProblemDetails
+  void                    (*paramHook)(const char* name, const char* value);  // the service's own URL-parameter hook - NULL: the global one (corRestParamHookF)
 } CorRestServiceSimplified;
 
 
@@ -114,6 +115,7 @@ typedef struct CorRestService
   uint64_t               ldOp;                         // LdOp bit (copied from CorRestServiceSimplified at init)
   CorRestServiceOptions   options;                      // author features + init-hook wildcard bits (see CorRestServiceOptions)
   void                  (*problemRender)(void);        // the service's own error body (copied from CorRestServiceSimplified), NULL = ProblemDetails
+  void                  (*paramHook)(const char* name, const char* value);  // the service's own URL-parameter hook (copied), NULL = the global one
   int                    wildcards;                    // 0, 1, or 2+
   bool                   greedy;                       // true if last wildcard is ** (matches multiple components)
   int                    charsBeforeFirstWildcard;     // length of fixed prefix before first '*'

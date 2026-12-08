@@ -113,6 +113,7 @@ static void servicePrepare(CorRestService* serviceP, CorRestServiceSimplified* s
   serviceP->ldOp             = simpleP->ldOp;
   serviceP->options          = simpleP->options;   // author-declared features; init hook adds wildcard bits below
   serviceP->problemRender    = simpleP->problemRender;
+  serviceP->paramHook        = simpleP->paramHook;
   serviceP->wildcards        = 0;
   serviceP->greedy           = false;
 
@@ -639,7 +640,14 @@ void corRestProcessRequest(void)
         goto respond;
       }
 
-      if (corRestParamHookF != NULL)
+      //
+      // A service with its own parameter hook (an API plugin whose parameters share a name with NGSI-LD's but not
+      // its grammar) gets every parameter there instead of in the global hook. It may hand the ones it does not
+      // own to the global hook itself.
+      //
+      if (corRest.serviceP->paramHook != NULL)
+        corRest.serviceP->paramHook(corRest.in.uriParamV[i].key, corRest.in.uriParamV[i].value);
+      else if (corRestParamHookF != NULL)
         corRestParamHookF(corRest.in.uriParamV[i].key, corRest.in.uriParamV[i].value);
     }
   }
