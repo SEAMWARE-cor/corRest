@@ -66,11 +66,25 @@ typedef struct CorRestServiceSimplified {
   uint64_t              ldOp;            // atomic-op bit (0 for non-NGSI-LD routes)
   CorRestServiceRoutine  payloadCheck;    // optional body validator (NULL = none)
   CorRestServiceOptions  options;         // declared features: wildcard checks, body kind (CorRestService.h)
+  void                 (*problemRender)(void);                           // own error body (NULL = ProblemDetails)
+  void                 (*paramHook)(const char* name, const char* value); // own URL-param hook (NULL = the global one)
+  uint64_t              supportedExtParams; // bitmask of accepted URL params of the extension field
 } CorRestServiceSimplified;
 
-// URL-param name → bitmask bit (for supportedParams)
+// URL-param name → bitmask bit (for supportedParams / supportedExtParams)
 typedef struct CorRestParam { const char* name; uint64_t bit; } CorRestParam;
+
+bool     corRestParamAdd(const CorRestParam* paramV);     // NGSI-LD's params: supportedParams, corRest.in.uriParamMask
+bool     corRestParamExtAdd(const CorRestParam* paramV);  // all others (a broker's own, an API plugin's): the
+                                                          // extension field - supportedExtParams, corRest.in.uriExtParamMask
+uint64_t corRestParamLookup(const char* name, bool* extP);
 ```
+
+The two fields are two different 64 bits: NGSI-LD's parameters have one to themselves, and whatever an
+application or a plugin adds has the other. In each field a bit belongs to the table that registered it: a
+parameter of another table on the same bit (or a name registered twice, differently) is refused - the add
+returns false and prints both names on stderr. Names of one table may share a bit (parameters a route always
+allows together).
 
 ### Server
 
