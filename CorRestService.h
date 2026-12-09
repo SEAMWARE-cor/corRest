@@ -70,6 +70,8 @@ typedef struct CorRestServiceOptions
                                    // @context-member rule is checked per element
     uint8_t  plainJsonBody   : 1;  // the body is JSON of the application's own, no JSON-LD document: the
                                    // payload hooks leave it as it is (no @context rules, no expansion)
+    uint8_t  ownAccept       : 1;  // the routine negotiates the response media type itself (e.g. text/plain):
+                                   // the broker's Accept precondition is not applied to this service
   } features;
 } CorRestServiceOptions;
 
