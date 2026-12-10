@@ -484,6 +484,10 @@ void corRestProcessRequest(void)
     if (!ok && corRestAcceptGeoJsonInput && mime == CorMimeGeoJson)
       ok = true;
 
+    // A notification receiver may accept any body: an NGSIv2 custom notification's text, ...
+    if (!ok && corRestAcceptAnyInput)
+      ok = true;
+
     if (!ok)
     {
       corRest.out.httpStatusCode = 415;
@@ -491,8 +495,15 @@ void corRestProcessRequest(void)
     }
   }
 
-  // Parse incoming JSON payload (if any)
-  if (corRest.in.payloadSize > 0)
+  //
+  // Parse incoming JSON payload (if any) - not a body of another media type a receiver accepted (corRestAcceptAnyInput):
+  // kept as it came
+  //
+  bool notJson = (corRestAcceptAnyInput == true) && (corRest.in.contentType != NULL) &&
+                 (corRest.in.contentMime != CorMimeJson) && (corRest.in.contentMime != CorMimeLdJson) &&
+                 (corRest.in.contentMime != CorMimeGeoJson) && (corRest.in.contentMime != CorMimeMergePatchJson);
+
+  if ((corRest.in.payloadSize > 0) && (notJson == false))
   {
     corRestPrePayloadParseHook();
     corRest.in.requestTree = corJsonParse(corRest.corJsonP, corRest.in.payload);

@@ -50,6 +50,7 @@ unsigned long long    corRestMaxRequestSize    = 2 * 1024 * 1024;  // § 6.3.4 /
 // geo+json entity input is correctly 415'd); a notification RECEIVER (ftClient)
 // turns it ON so it can accept geo+json NOTIFICATIONS on its /notify endpoint.
 bool                  corRestAcceptGeoJsonInput = false;
+bool                  corRestAcceptAnyInput     = false;   // corRestHooks.h
 
 
 
@@ -318,4 +319,15 @@ bool corRestFinishCoroutineAllowed(void)
 void corRestSetUpgradeHook(CorRestUpgradeHook fn)
 {
   corRestUpgradeHookF = fn;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestAcceptAnyInputSet - accept a body of any Content-Type on POST/PUT/PATCH (corRestHooks.h)
+//
+void corRestAcceptAnyInputSet(bool on)
+{
+  corRestAcceptAnyInput = on;
 }
