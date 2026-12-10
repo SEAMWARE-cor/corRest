@@ -11,7 +11,7 @@
 
 #define _GNU_SOURCE                              // strcasestr
 #include <stdlib.h>                              // strtol, malloc, free, atoi
-#include <string.h>                              // memchr, memcpy, memmove, strlen, strncasecmp, strcasestr
+#include <string.h>                              // memchr, memcpy, memmove, strlen, strncmp, strncasecmp, strcasestr
 #include <strings.h>                             // strcasestr
 #include <stdbool.h>                             // bool, true, false
 
@@ -179,7 +179,7 @@ int corRestClientResponseComplete(CorRestClientConn* conn)
 
   int   contentLength = -1;
   bool  chunked       = false;
-  bool  keepAlive     = true;
+  bool  keepAlive     = (len < 8) || (strncmp(buf, "HTTP/1.0", 8) != 0);   // RFC 9112 § 9.3: HTTP/1.0 persists only on "keep-alive"
 
   while (p < end)
   {
@@ -480,7 +480,7 @@ int corRestClientParseResponse(CorRestClientConn* conn, CorRestClientResponse* r
 
   int   contentLength = -1;
   bool  chunked       = false;
-  bool  keepAlive     = true;
+  bool  keepAlive     = (len < 8) || (strncmp(buf, "HTTP/1.0", 8) != 0);   // RFC 9112 § 9.3: HTTP/1.0 persists only on "keep-alive"
 
   while (p < end)
   {

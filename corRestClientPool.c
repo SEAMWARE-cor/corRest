@@ -79,19 +79,33 @@ static bool connMatch(CorRestClientConn* conn, const char* host, unsigned short 
 
 // -----------------------------------------------------------------------------
 //
-// evictExpired - Evict one expired connection from a bucket
+// evictExpired - close every idle connection of the pool, in any bucket, unused for longer than the idle timeout
 //
-static void evictExpired(int bucket, uint64_t now)
+// Called on every get, under the pool mutex: a host never contacted again has its idle connections closed too
+// (a bucket swept only when its own host is asked for kept them - and, once the peer had closed them, their
+// sockets in CLOSE_WAIT - for good). A few connections per host: the walk is short.
+//
+static void evictExpired(uint64_t now)
 {
-  CorRestClientConn** pp   = &pool.buckets[bucket].head;
-  int                secs = pool.idleTimeoutSec;
+  if (pool.totalIdle == 0)
+    return;
 
-  while (*pp != NULL)
+  uint64_t maxIdleMs = (uint64_t) pool.idleTimeoutSec * 1000;
+
+  for (int bucket = 0; bucket < CORR_POOL_BUCKETS; bucket++)
   {
-    CorRestClientConn* c = *pp;
+    CorRestClientConn** pp = &pool.buckets[bucket].head;
 
-    if ((now - c->lastUsed) > (uint64_t)secs * 1000)
+    while (*pp != NULL)
     {
+      CorRestClientConn* c = *pp;
+
+      if ((now - c->lastUsed) <= maxIdleMs)
+      {
+        pp = &c->next;
+        continue;
+      }
+
       *pp = c->next;
       pool.buckets[bucket].count--;
       pool.totalIdle--;
@@ -102,10 +116,7 @@ static void evictExpired(int bucket, uint64_t now)
         close(c->fd);
       free(c->buf);
       free(c);
-      return;
     }
-
-    pp = &c->next;
   }
 }
 
@@ -174,7 +185,7 @@ CorRestClientConn* corRestClientPoolGet(const char* host, unsigned short port, b
 
   pthread_mutex_lock(&pool.mutex);
 
-  evictExpired(bucket, now);
+  evictExpired(now);
 
   CorRestClientConn** pp = &pool.buckets[bucket].head;
 
