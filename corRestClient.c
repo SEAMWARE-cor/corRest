@@ -683,6 +683,25 @@ static int corRestClientSendOnce(CorRestClientRequest* req, CorRestClientRespons
       setError(resp, CORR_ERR_TIMEOUT, "Request timeout");
       return CORR_ERR_TIMEOUT;
     }
+    //
+    // The peer closed: a response without Content-Length that is not chunked and not kept alive (HTTP/1.0, or
+    // "Connection: close") ends right there - RFC 9112 § 6.3 item 8. The parse knows that case; anything else it
+    // refuses is truncated. As corRestClientMulti does.
+    //
+    if ((r == -3) && (conn->bufLen > 0))
+    {
+      int parseResult = corRestClientParseResponse(conn, resp, req->allocP);
+
+      if (parseResult == 0)
+        return 0;
+      responseInit(resp);   // a parse that failed half-way may have set the status: a truncated response has none
+      if (parseResult == -2)
+      {
+        setError(resp, CORR_ERR_ALLOC, "Failed to allocate the response");
+        return CORR_ERR_ALLOC;
+      }
+    }
+
     if (r < 0)
     {
       setError(resp, CORR_ERR_RECV, r == -3 ? "Connection closed" : strerror(errno));
