@@ -211,6 +211,19 @@ extern void corRestAcceptGeoJsonInputSet(bool on);
 
 // -----------------------------------------------------------------------------
 //
+// corRestAcceptAnyInput - accept a body of any Content-Type on POST/PUT/PATCH, a non-JSON one kept as it came
+//
+// For a receiver of notifications (a test's corTestClient): an NGSIv2 custom notification may be text/plain, or
+// whatever its template says. A body that is not JSON (application/json, ld+json, geo+json, merge-patch+json) is not
+// parsed: corRest.in.payload holds it, corRest.in.requestTree is NULL. OFF by default - the broker's 415 gate stays.
+//
+extern bool corRestAcceptAnyInput;
+extern void corRestAcceptAnyInputSet(bool on);
+
+
+
+// -----------------------------------------------------------------------------
+//
 // CorRestCorsConfig - CORS configuration
 //
 // Set allowOrigin to "*" for open access, or a specific origin.
