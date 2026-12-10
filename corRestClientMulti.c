@@ -937,7 +937,11 @@ int corRestClientMultiPerform(CorRestClientMulti* multi, int timeoutMs)
                 multi->done++;
                 break;
               }
-              // pr != 0 → genuinely truncated/malformed; fall through to error
+              // pr != 0 → genuinely truncated/malformed; fall through to error - with no status: a parse that
+              // failed half-way may have set one, and a caller looking at it alone would take the truncated
+              // response for a success
+              entry->resp.statusCode  = 0;
+              entry->resp.headerCount = 0;
             }
 
             entry->resp.error = (n == 0) ? CORR_ERR_CLOSED : CORR_ERR_RECV;
