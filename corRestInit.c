@@ -828,6 +828,7 @@ void corRestProcessRequest(void)
       else
       {
         corJsonRender(corRest.corJsonP, corRest.out.responseTree, responseBody);
+        responseBodySize = strlen(responseBody);
       }
     }
     else
@@ -842,12 +843,8 @@ void corRestProcessRequest(void)
         responseBodySize = 0;
       }
       else
-      {
-        corJsonFastRender(corRest.out.responseTree, responseBody);
-      }
+        responseBodySize = corJsonFastRender(corRest.out.responseTree, responseBody);   // its length: no strlen of the body
     }
-    if (responseBody != NULL && responseBody[0] != 0)
-      responseBodySize = strlen(responseBody);
   }
   else if (corRest.out.payload != NULL)
   {
