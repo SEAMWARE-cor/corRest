@@ -72,6 +72,8 @@ typedef struct CorRestServiceOptions
                                    // payload hooks leave it as it is (no @context rules, no expansion)
     uint8_t  ownAccept       : 1;  // the routine negotiates the response media type itself (e.g. text/plain):
                                    // the broker's Accept precondition is not applied to this service
+    uint8_t  noLdContext     : 1;  // the response is no JSON-LD document (an API plugin's own API - NGSIv2): no
+                                   // @context is advertised with it, neither a Link header nor an inline @context
   } features;
 } CorRestServiceOptions;
 
