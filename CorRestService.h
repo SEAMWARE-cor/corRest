@@ -74,6 +74,9 @@ typedef struct CorRestServiceOptions
                                    // the broker's Accept precondition is not applied to this service
     uint8_t  noLdContext     : 1;  // the response is no JSON-LD document (an API plugin's own API - NGSIv2): no
                                    // @context is advertised with it, neither a Link header nor an inline @context
+    uint8_t  onIoThread      : 1;  // the routine waits for nothing of its own: it may run on the I/O thread that read
+                                   // the request, no worker - if the application's CorRestInlineHook agrees (it reads
+                                   // the bit from corRest.routeP)
   } features;
 } CorRestServiceOptions;
 

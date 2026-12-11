@@ -67,6 +67,11 @@ typedef struct CorRestState
   // Matched service
   CorRestService*          serviceP;
 
+  // The route, found before the dispatch decision (corRestAsyncDispatch, for the application's CorRestInlineHook):
+  // corRestProcessRequest takes it as serviceP instead of looking it up again. NULL with routeLooked: no route.
+  CorRestService*          routeP;
+  bool                     routeLooked;
+
   // Payload accumulation (during the backend's body reads)
   int                     payloadBufSize;
 

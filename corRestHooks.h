@@ -79,7 +79,10 @@ typedef void  (*CorRestUserDataFreeHook)(void* userData);
 //
 // The app knows what can wait, corRest does not: true = run it here, false = hand it off as
 // before. The request is parsed only as far as the backend got - verb, URL, headers, raw body - and
-// the answer must come from those, cheaply. No hook = every request is handed off, as it always was.
+// the answer must come from those, cheaply, and from the route: corRest.routeP (NULL: no route), whose
+// options.features.onIoThread says its routine waits for nothing of its own. corRest.in.urlPath is
+// already cut at the route's wildcards (corRest.in.wildcard[]). No hook = every request is handed off,
+// as it always was.
 // The post-response phase (deferred notifications) is not affected.
 //
 typedef bool (*CorRestInlineHook)(void);
