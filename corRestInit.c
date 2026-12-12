@@ -442,7 +442,7 @@ void corRestProcessRequest(void)
     // tailor validation (e.g. batch ops surface per-element @context errors as
     // 207 entries instead of a global 400). serviceP may stay NULL here; the
     // 404/405 handling below still runs in that case.
-    corRest.serviceP = corRestServiceLookup(&routesOf()[corRest.in.verb]);
+    corRest.serviceP = (corRest.routeLooked == true) ? corRest.routeP : corRestServiceLookup(&routesOf()[corRest.in.verb]);
 
   //
   // Admission (corRestSetAdmitHook) - before anything is done for the request: a client that is not
@@ -1325,6 +1325,16 @@ bool corRestAsyncDispatch(void)
 {
   if (corRestAsyncPoolUp() == false)
     return false;                                     // pool down: inline, and not counted - no choice was made (*)
+
+  //
+  // The hook may ask the route (CorRestServiceOptions onIoThread): found here, once - corRestProcessRequest takes
+  // it. The lookup ends the path at its wildcards (NULs), so from here on corRest.in.urlPath is no longer the whole path.
+  //
+  if ((corRestInlineHookF != NULL) && (corRest.in.verb < CorVerbs))
+  {
+    corRest.routeP      = corRestServiceLookup(&routesOf()[corRest.in.verb]);
+    corRest.routeLooked = true;
+  }
 
   if ((corRestInlineHookF != NULL) && (corRestInlineHookF() == true))
   {
