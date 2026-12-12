@@ -77,6 +77,8 @@ typedef struct CorRestServiceOptions
     uint8_t  onIoThread      : 1;  // the routine waits for nothing of its own: it may run on the I/O thread that read
                                    // the request, no worker - if the application's CorRestInlineHook agrees (it reads
                                    // the bit from corRest.routeP)
+    uint8_t  textBody        : 1;  // the body may also be text/plain (an API plugin's own API - NGSIv2's attribute value):
+                                   // kept as it came, in corRest.in.payload, no tree - the routine reads it
   } features;
 } CorRestServiceOptions;
 

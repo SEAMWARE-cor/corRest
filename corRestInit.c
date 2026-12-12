@@ -460,6 +460,12 @@ void corRestProcessRequest(void)
   if ((corRestAdmitHookF != NULL) && (corRest.selfForwardDepth == 0) && (corsPreflight == false) && (corRestAdmitHookF() == false))
     goto respond;
 
+  //
+  // A text/plain body on a route that takes one (features.textBody): no JSON - kept as it came
+  //
+  bool textBody = (corRest.serviceP != NULL) && (corRest.serviceP->options.features.textBody == 1) &&
+                  (corRest.in.contentType != NULL) && (strncasecmp(corRest.in.contentType, "text/plain", sizeof("text/plain") - 1) == 0);
+
   // § 6.3.4 — Unsupported Media Type. POST / PATCH / PUT on a body-bearing
   // NGSI-LD endpoint with a Content-Type that isn't application/json or
   // application/ld+json (with or without a charset parameter): 415, body
@@ -488,6 +494,10 @@ void corRestProcessRequest(void)
     if (!ok && corRestAcceptAnyInput)
       ok = true;
 
+    // A route declared textBody takes text/plain too
+    if (!ok && textBody)
+      ok = true;
+
     if (!ok)
     {
       corRest.out.httpStatusCode = 415;
@@ -499,9 +509,10 @@ void corRestProcessRequest(void)
   // Parse incoming JSON payload (if any) - not a body of another media type a receiver accepted (corRestAcceptAnyInput):
   // kept as it came
   //
-  bool notJson = (corRestAcceptAnyInput == true) && (corRest.in.contentType != NULL) &&
-                 (corRest.in.contentMime != CorMimeJson) && (corRest.in.contentMime != CorMimeLdJson) &&
-                 (corRest.in.contentMime != CorMimeGeoJson) && (corRest.in.contentMime != CorMimeMergePatchJson);
+  bool notJson = ((corRestAcceptAnyInput == true) && (corRest.in.contentType != NULL) &&
+                  (corRest.in.contentMime != CorMimeJson) && (corRest.in.contentMime != CorMimeLdJson) &&
+                  (corRest.in.contentMime != CorMimeGeoJson) && (corRest.in.contentMime != CorMimeMergePatchJson)) ||
+                 (textBody == true);
 
   if ((corRest.in.payloadSize > 0) && (notJson == false))
   {
@@ -697,7 +708,7 @@ void corRestProcessRequest(void)
        corRest.in.verb == CorVerbPut   ||
        corRest.in.verb == CorVerbPatch))
   {
-    if (corRest.in.payload != NULL && corRest.in.requestTree == NULL)
+    if (corRest.in.payload != NULL && corRest.in.requestTree == NULL && textBody == false)
     {
       // Failed JSON parse: per § 4.9 / § 6.3.4 this is InvalidRequest at 400,
       // not 415 (which is reserved for unsupported Content-Type). A body nested
@@ -710,7 +721,7 @@ void corRestProcessRequest(void)
                       "request body is not valid JSON");
       goto respond;
     }
-    if (corRest.in.requestTree == NULL)
+    if ((corRest.in.requestTree == NULL) && ((textBody == false) || (corRest.in.payloadSize == 0)))
     {
       // § 5.5.4: an empty body is "not a valid JSON document" → InvalidRequest.
       corRestProblem(400, COR_REST_ERROR_INVALID_REQ, "Invalid Request", "no payload");
