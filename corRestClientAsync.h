@@ -64,7 +64,11 @@ extern bool corRestClientAsyncOn(void);
 // loop holds queueMax requests. doneF(ctx, ...) is called once, later, on the loop's thread. 0 ok, -1 not
 // sent (the sender is not running, or out of memory) - doneF is then not called.
 //
-extern int corRestClientAsyncSend(CorRestClientRequest* reqP, CorRestAsyncDone doneF, void* ctx);
+// key - the order key: the requests handed over with one key go out one at a time, each when the one before
+// it is answered, in the order handed over (one receiver's notifications of one subscription); requests of
+// different keys, or with none (NULL), in any order, many at once.
+//
+extern int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDone doneF, void* ctx);
 
 
 

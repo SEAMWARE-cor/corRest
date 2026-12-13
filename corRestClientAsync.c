@@ -9,7 +9,7 @@
 #include <stdlib.h>                              // malloc, calloc, free
 #include <string.h>                              // memset, memcpy, strlen
 #include <stdbool.h>                             // bool, true, false
-#include <stdint.h>                              // uint64_t
+#include <stdint.h>                              // uint64_t, uintptr_t
 #include <unistd.h>                              // read, close
 #include <errno.h>                               // errno, EINTR
 #include <pthread.h>                             // pthread_*
@@ -32,7 +32,9 @@
 //
 typedef struct AsyncJob
 {
-  struct AsyncJob*  next;
+  struct AsyncJob*  next;                        // in the loop's queue, or in its key's waiting list
+  struct AsyncLoop* loopP;
+  void*             key;                         // the order key - NULL: none
   CorRestVerb       verb;
   char*             url;
   char**            headerV;                     // name, value, name, value, ...
@@ -51,6 +53,16 @@ typedef struct AsyncJob
 //
 // AsyncLoop - one thread of the sender
 //
+typedef struct AsyncKey
+{
+  void*             key;
+  AsyncJob*         waitHead;                    // the key's requests handed over after the one on its way
+  AsyncJob*         waitTail;
+  struct AsyncKey*  next;                        // in its bucket
+} AsyncKey;
+
+#define KEY_BUCKETS 1024
+
 typedef struct AsyncLoop
 {
   pthread_t        tid;
@@ -62,6 +74,9 @@ typedef struct AsyncLoop
   AsyncJob*        tail;
   int              outstanding;                  // handed over and not finished (waiting + on their way)
   int              running;                      // on their way (a coroutine each) - the loop's thread only
+  AsyncJob*        readyHead;                    // a key's next, ready to start - the loop's thread only
+  AsyncJob*        readyTail;
+  AsyncKey*        keyV[KEY_BUCKETS];            // the keys with a request on its way - the loop's thread only
   bool             stopping;
 } AsyncLoop;
 
@@ -75,12 +90,38 @@ static unsigned int  nextLoop  = 0;              // round robin over the loops
 
 // -----------------------------------------------------------------------------
 //
+// keyHash / keyLookup - the keys with a request on its way, of one loop
+//
+static unsigned int keyHash(void* key)
+{
+  uintptr_t k = (uintptr_t) key;
+
+  return (unsigned int) ((k >> 4) ^ (k >> 16));
+}
+
+static AsyncKey** keyLookup(AsyncLoop* lP, void* key)
+{
+  AsyncKey** kPP = &lP->keyV[keyHash(key) % KEY_BUCKETS];
+
+  while ((*kPP != NULL) && ((*kPP)->key != key))
+    kPP = &(*kPP)->next;
+
+  return kPP;                                    // *kPP NULL: the key has nothing on its way
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // jobRun - one request, in a coroutine of the loop: sent, its answer handed to the caller's function
+//
+// A request with an order key: the next one of its key, if any, is made ready - the loop starts it
 //
 static void jobRun(void* arg)
 {
   AsyncJob*              jobP = (AsyncJob*) arg;
-  AsyncLoop*             lP   = (AsyncLoop*) jobP->next;   // the loop, parked here by loopDrain
+  AsyncLoop*             lP   = jobP->loopP;
+  void*                  key  = jobP->key;
   CorRestClientRequest   req;
   CorRestClientResponse  resp;
 
@@ -105,14 +146,62 @@ static void jobRun(void* arg)
 
   lP->running -= 1;
 
+  bool ready = false;
+
+  if (key != NULL)
+  {
+    AsyncKey** kPP = keyLookup(lP, key);
+    AsyncKey*  kP  = *kPP;
+
+    if ((kP != NULL) && (kP->waitHead != NULL))  // the key's next: ready, the key stays on its way
+    {
+      AsyncJob* nextP = kP->waitHead;
+
+      kP->waitHead = nextP->next;
+      if (kP->waitHead == NULL)
+        kP->waitTail = NULL;
+
+      nextP->next = NULL;
+      if (lP->readyTail == NULL)
+        lP->readyHead = nextP;
+      else
+        lP->readyTail->next = nextP;
+      lP->readyTail = nextP;
+      ready         = true;
+    }
+    else if (kP != NULL)                         // nothing more of the key
+    {
+      *kPP = kP->next;
+      free(kP);
+    }
+  }
+
   pthread_mutex_lock(&lP->mutex);
   lP->outstanding -= 1;
   bool waiting = (lP->head != NULL);
   pthread_cond_signal(&lP->room);
   pthread_mutex_unlock(&lP->mutex);
 
-  if (waiting == true)                           // room for one more on its way: the loop starts it
+  if ((waiting == true) || (ready == true))      // room for one more on its way: the loop starts it
     corEventfdSignal(lP->wakeFd);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// jobStart - a request on its way, in a coroutine of its own
+//
+static void jobStart(AsyncLoop* lP, AsyncJob* jobP)
+{
+  lP->running += 1;
+
+  CorCo* coP = corCoCreate(jobRun, jobP);
+
+  if (coP != NULL)
+    corCoLoopResume(coP);
+  else
+    jobRun(jobP);                                // out of coroutine stacks: here, its waits a poll() each
 }
 
 
@@ -121,11 +210,25 @@ static void jobRun(void* arg)
 //
 // loopDrain - the jobs waiting, each started in a coroutine of its own - while fewer than inFlightMax are on their way
 //
+// First the ready ones (a key's next, its previous answered), then those handed over: one whose key has a request on
+// its way waits in the key's list, behind it - a key's requests go out one at a time, in the order handed over
+//
 static void loopDrain(AsyncLoop* lP)
 {
   uint64_t count;
 
-  if (read(lP->wakeFd, &count, sizeof(count)) < 0) {}   // the wake-up itself - the list is what counts
+  if (read(lP->wakeFd, &count, sizeof(count)) < 0) {}   // the wake-up itself - the lists are what counts
+
+  while ((lP->running < inFlightMax) && (lP->readyHead != NULL))
+  {
+    AsyncJob* jobP = lP->readyHead;
+
+    lP->readyHead = jobP->next;
+    if (lP->readyHead == NULL)
+      lP->readyTail = NULL;
+
+    jobStart(lP, jobP);
+  }
 
   while (lP->running < inFlightMax)
   {
@@ -143,15 +246,34 @@ static void loopDrain(AsyncLoop* lP)
     if (jobP == NULL)
       break;
 
-    jobP->next   = (AsyncJob*) lP;               // jobRun finds its loop here
-    lP->running += 1;
+    jobP->next = NULL;
 
-    CorCo* coP = corCoCreate(jobRun, jobP);
+    if (jobP->key != NULL)
+    {
+      AsyncKey** kPP = keyLookup(lP, jobP->key);
 
-    if (coP != NULL)
-      corCoLoopResume(coP);
-    else
-      jobRun(jobP);                              // out of coroutine stacks: here, its waits a poll() each
+      if (*kPP != NULL)                          // its key has one on its way: behind it
+      {
+        if ((*kPP)->waitTail == NULL)
+          (*kPP)->waitHead = jobP;
+        else
+          (*kPP)->waitTail->next = jobP;
+        (*kPP)->waitTail = jobP;
+        continue;
+      }
+
+      AsyncKey* kP = (AsyncKey*) calloc(1, sizeof(AsyncKey));
+
+      if (kP != NULL)                            // out of memory: sent with no order kept
+      {
+        kP->key = jobP->key;
+        *kPP    = kP;
+      }
+      else
+        jobP->key = NULL;
+    }
+
+    jobStart(lP, jobP);
   }
 }
 
@@ -279,7 +401,7 @@ bool corRestClientAsyncOn(void)
 //
 // corRestClientAsyncSend -
 //
-int corRestClientAsyncSend(CorRestClientRequest* reqP, CorRestAsyncDone doneF, void* ctx)
+int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDone doneF, void* ctx)
 {
   if (loopN == 0)
     return -1;
@@ -347,9 +469,13 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, CorRestAsyncDone doneF, v
   }
 
   //
-  // To a loop - waiting while it holds queueMax
+  // To a loop - a key always to the same one - waiting while it holds queueMax
   //
-  AsyncLoop* lP = &loopV[__atomic_fetch_add(&nextLoop, 1, __ATOMIC_RELAXED) % loopN];
+  unsigned int ix = (key != NULL) ? keyHash(key) : __atomic_fetch_add(&nextLoop, 1, __ATOMIC_RELAXED);
+  AsyncLoop*   lP = &loopV[ix % loopN];
+
+  jobP->loopP = lP;
+  jobP->key   = key;
 
   pthread_mutex_lock(&lP->mutex);
 
