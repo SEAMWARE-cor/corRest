@@ -169,6 +169,7 @@ LIB_SOURCES   = corRestInit.c           \
                 corRestClientParse.c    \
                 corRestClientTls.c      \
                 corRestClientMulti.c    \
+                corRestClientAsync.c    \
                 $(CLIENT_PROXY_SOURCE)  \
                 $(JWT_SOURCES)
 
