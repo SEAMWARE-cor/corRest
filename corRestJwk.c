@@ -17,6 +17,7 @@
 #include <openssl/evp.h>                             // EVP_PKEY, EVP_DigestVerify*
 #include <openssl/param_build.h>                     // OSSL_PARAM_BLD
 
+#include "corLog/corLog.h"                           // COR_W
 #include "corAlloc/CorAlloc.h"                       // CorAlloc
 #include "corAlloc/corAllocBufferInit.h"             // corAllocBufferInit
 #include "corAlloc/corAllocBufferReset.h"            // corAllocBufferReset
@@ -124,9 +125,14 @@ static EVP_PKEY* pkeyFromParams(const char* type, OSSL_PARAM_BLD* bldP)
 
 // -----------------------------------------------------------------------------
 //
-// rsaKey - an RSA public key from a JWK's n and e (RFC 7518 § 6.3.1)
+// rsaKey - an RSA public key from a JWK's n and e (RFC 7518 § 6.3.1); NULL for one under 2048 bits
 //
-static EVP_PKEY* rsaKey(CorNode* jwkP)
+// RFC 7518 § 3.3: "A key of size 2048 bits or larger MUST be used with these algorithms" (and NIST SP 800-131A
+// disallows signing with a smaller RSA key since 2014). A provider publishing a smaller key is misconfigured:
+// its tokens are refused (401) rather than trusted, and the log says why - once per JWK Set, as a set equal to the
+// one in use is not loaded again.
+//
+static EVP_PKEY* rsaKey(CorNode* jwkP, const char* kid)
 {
   int             nLen = 0;
   int             eLen = 0;
@@ -148,6 +154,13 @@ static EVP_PKEY* rsaKey(CorNode* jwkP)
     OSSL_PARAM_BLD_free(bldP);
     BN_free(nP);
     BN_free(eP);
+  }
+
+  if ((keyP != NULL) && (EVP_PKEY_get_bits(keyP) < 2048))
+  {
+    COR_W("JWK '%s': an RSA key of %d bits - under 2048 (RFC 7518 § 3.3), not used", (kid != NULL) ? kid : "", EVP_PKEY_get_bits(keyP));
+    EVP_PKEY_free(keyP);
+    keyP = NULL;
   }
 
   free(nBuf);
@@ -285,7 +298,7 @@ bool corRestJwkLoad(char* jwksText, void (*changed)(void), char* errorBuf, int e
     if ((kty != NULL) && (strcmp(kty, "RSA") == 0))
     {
       kP->kty   = JwkKtyRsa;
-      kP->pkeyP = rsaKey(jwkP);
+      kP->pkeyP = rsaKey(jwkP, kid);
     }
     else if ((kty != NULL) && (strcmp(kty, "EC") == 0))
     {
