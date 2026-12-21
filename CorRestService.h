@@ -60,7 +60,7 @@ typedef struct CorRestServiceOptions
   struct
   {
     uint8_t  uriAt0   : 1;   // wildcard[0] must be a valid URI (entity/sub/reg/map id)
-    uint8_t  nameAt1  : 1;   // wildcard[1] must be a valid attribute name (§ 4.6.2)
+    uint8_t  nameAt1  : 1;   // wildcard[1] must be a valid attribute name (§ 5.2.2.3)
     uint8_t  uriAt2   : 1;   // wildcard[2] must be a valid instance URI
   } wildcards;
 

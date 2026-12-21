@@ -40,7 +40,7 @@
 //
 //   THE BODY LIMIT. MHD delivers a body in chunks and can be told to stop
 //   mid-stream; corHttp delivers a whole request or none, so "stop reading" has
-//   to become "do not start". Its cap is set from corRest's § 6.3.2 threshold
+//   to become "do not start". Its cap is set from corRest's TS 104-176 § 6.3.2 threshold
 //   here, and over it corHttp hands the request up WITHOUT its body - which is
 //   exactly what corRestBodyPolicyCheck needs, since that answers from the
 //   Content-Length header and not from the bytes.
@@ -827,7 +827,7 @@ int corRestBackendStart(unsigned short port, int poolSize, char* keyPem, char* c
   }
 
   //
-  // The same § 6.3.2 threshold the dispatch enforces, plus room for the headers
+  // The same TS 104-176 § 6.3.2 threshold the dispatch enforces, plus room for the headers
   // that arrive in the same buffer as the body.
   //
   // Over it, corHttp delivers the request WITHOUT its body rather than reading
