@@ -204,7 +204,7 @@ extern void corRestSetUserDataHooks(CorRestUserDataAllocHook allocFn, CorRestUse
 extern void corRestSetPrettySpaces(int spaces);
 extern void corRestSetMaxRequestSize(unsigned long long bytes);
 
-// Accept application/geo+json on body-bearing POST/PUT/PATCH (the § 6.3.4 415
+// Accept application/geo+json on body-bearing POST/PUT/PATCH (the TS 104-176 § 6.2.2 415
 // gate otherwise allows only json/ld+json). OFF for the broker; a notification
 // receiver (ftClient) sets it ON to accept geo+json notifications.
 extern bool corRestAcceptGeoJsonInput;

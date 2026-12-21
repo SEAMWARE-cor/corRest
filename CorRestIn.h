@@ -33,7 +33,7 @@
 // Content-Type (classified on reception by corMimeTypeParse) and the Accept
 // header (negotiated by corAcceptParse) — so the code compares an enum instead
 // of strcasecmp-ing header strings. Numeric values are fixed: Json = 0 (the
-// zero-init / absent-Accept default, § 6.3.4), None = -1 ("not acceptable" /
+// zero-init / absent-Accept default, TS 104-176 § 6.2.2), None = -1 ("not acceptable" /
 // unsupported). MergePatchJson is Content-Type only.
 //
 typedef enum CorMimeType
@@ -82,7 +82,7 @@ typedef struct CorRestIn
   // Pretty-print indentation (0 = compact, from ?pretty=N)
   int         prettySpaces;
 
-  // § 6.3.4 — set when a POST/PATCH/PUT arrives without Content-Length;
+  // TS 104-176 § 6.2.2 — set when a POST/PATCH/PUT arrives without Content-Length;
   // the dispatcher emits a body-less 411 in that case.
   bool        contentLengthMissing;
 

@@ -43,10 +43,10 @@ CorRestServiceInitHook corRestServiceInitHookF  = NULL;
 CorRestUserDataAllocHook corRestUserDataAllocHookF = NULL;
 CorRestUserDataFreeHook  corRestUserDataFreeHookF  = NULL;
 int                   corRestDefaultPrettySpaces = 0;
-unsigned long long    corRestMaxRequestSize    = 2 * 1024 * 1024;  // § 6.3.4 / § 6.3.2 — 413 threshold; default 2 MiB
+unsigned long long    corRestMaxRequestSize    = 2 * 1024 * 1024;  // TS 104-176 § 6.2.2 / TS 104-176 § 6.3.2 — 413 threshold; default 2 MiB
 
 // Opt-in: also accept application/geo+json on body-bearing POST/PUT/PATCH (the
-// § 6.3.4 415 gate otherwise allows only json/ld+json). OFF for the broker (a
+// TS 104-176 § 6.2.2 415 gate otherwise allows only json/ld+json). OFF for the broker (a
 // geo+json entity input is correctly 415'd); a notification RECEIVER (ftClient)
 // turns it ON so it can accept geo+json NOTIFICATIONS on its /notify endpoint.
 bool                  corRestAcceptGeoJsonInput = false;
@@ -242,7 +242,7 @@ void corRestAcceptGeoJsonInputSet(bool on)
 
 // -----------------------------------------------------------------------------
 //
-// corRestSetMaxRequestSize - § 6.3.2 413 threshold (in bytes).
+// corRestSetMaxRequestSize - TS 104-176 § 6.3.2 413 threshold (in bytes).
 //
 // 0 = disable the cap (let MHD's transport-level limits kick in).
 //

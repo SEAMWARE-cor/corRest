@@ -148,9 +148,9 @@ static double extractQ(const char* params, const char* entryEnd)
 // types. Highest q wins; equal q → first-listed wins; q=0 excludes a type.
 // "*/*" and "application/*" count as q for json (the default representation).
 //
-//   - NULL or empty Accept           → CorMimeJson (§ 6.3.4: default)
+//   - NULL or empty Accept           → CorMimeJson (TS 104-176 § 6.2.2: default)
 //   - one of the three is acceptable → corresponding type, highest q wins
-//   - none of the three is acceptable → CorMimeNone  (§ 6.3.4: 406)
+//   - none of the three is acceptable → CorMimeNone  (TS 104-176 § 6.2.2: 406)
 //
 // geo+json by itself counts as "acceptable" here; the route layer enforces the
 // "geo+json-only is 406 outside Retrieve/Query Entity" rule.
@@ -220,7 +220,7 @@ CorMimeType corAcceptParse(const char* acceptHeader)
   if (qLdJson  == 0) qLdJson  = -1.0;
   if (qGeoJson == 0) qGeoJson = -1.0;
 
-  // No acceptable type — § 6.3.4 mandates HTTP 406. The route layer
+  // No acceptable type — TS 104-176 § 6.2.2 mandates HTTP 406. The route layer
   // makes that decision; we just signal "none acceptable".
   if (qJson < 0 && qLdJson < 0 && qGeoJson < 0)
     return CorMimeNone;

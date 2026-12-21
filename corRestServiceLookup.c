@@ -134,7 +134,7 @@ CorRestService* corRestServiceLookup(CorRestServiceVector* serviceV)
 
                 // For non-greedy *, wildcard must not contain '/' (single component only).
                 // Exception: URL-form identifiers (scheme://...) are accepted as one segment
-                // because NGSI-LD ids may be full URLs (§ 4.3.2 / § 4.6.2).
+                // because NGSI-LD ids may be full URLs (§ 5.2.6.4.1 / § 5.2.2.3).
                 if (!serviceP->greedy)
                 {
                   int wildcardLen = endIndex - serviceP->charsBeforeFirstWildcard;
@@ -163,7 +163,7 @@ CorRestService* corRestServiceLookup(CorRestServiceVector* serviceV)
 
               // For non-greedy *, wildcard must not contain '/' — unless the
               // value is URL-form (scheme://...), which counts as one segment
-              // per § 4.3.2 / § 4.6.2 (URI ids may be URLs).
+              // per § 5.2.6.4.1 / § 5.2.2.3 (URI ids may be URLs).
               if (!serviceP->greedy &&
                   strchr(wildcardValue, '/') != NULL &&
                   !isUrlForm(wildcardValue, wildcardValue + strlen(wildcardValue)))

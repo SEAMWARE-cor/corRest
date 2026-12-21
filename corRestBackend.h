@@ -175,8 +175,8 @@ extern void  corRestUriParamAdd(char* name, char* value);
 //
 // corRestBodyPolicyCheck - the two answers that are decided before the body
 //
-// § 6.3.4: POST/PATCH/PUT to an NGSI-LD route must carry Content-Length (411,
-// no payload). § 6.3.2: an announced body over the broker's cap is a 413.
+// TS 104-176 § 6.2.2: POST/PATCH/PUT to an NGSI-LD route must carry Content-Length (411,
+// no payload). TS 104-176 § 6.3.2: an announced body over the broker's cap is a 413.
 // Both are known from the request line and the headers alone, which is why
 // they are here and not in the dispatch: a backend that streams the body wants
 // to stop reading it, and one that has it already wants to not parse it.

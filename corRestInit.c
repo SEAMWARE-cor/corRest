@@ -402,7 +402,7 @@ void corRestProcessRequest(void)
   // leak in. (The whole final call runs without yielding to the pool.)
   corRestPreDispatchHook();
 
-  // § 6.3.4 — POST/PATCH/PUT without Content-Length: emit 411 with no
+  // TS 104-176 § 6.2.2 — POST/PATCH/PUT without Content-Length: emit 411 with no
   // body and skip everything else.
   if (corRest.in.contentLengthMissing)
   {
@@ -466,7 +466,7 @@ void corRestProcessRequest(void)
   bool textBody = (corRest.serviceP != NULL) && (corRest.serviceP->options.features.textBody == 1) &&
                   (corRest.in.contentType != NULL) && (strncasecmp(corRest.in.contentType, "text/plain", sizeof("text/plain") - 1) == 0);
 
-  // § 6.3.4 — Unsupported Media Type. POST / PATCH / PUT on a body-bearing
+  // TS 104-176 § 6.2.2 — Unsupported Media Type. POST / PATCH / PUT on a body-bearing
   // NGSI-LD endpoint with a Content-Type that isn't application/json or
   // application/ld+json (with or without a charset parameter): 415, body
   // empty (spec wording: "shall result in just a 415 HTTP status code
@@ -482,7 +482,7 @@ void corRestProcessRequest(void)
     bool ok = (mime == CorMimeJson || mime == CorMimeLdJson);
 
     // PATCH also accepts application/merge-patch+json (RFC 7396 / NGSI-LD
-    // § 5.6.18 Merge / § 5.6.5 Partial Update). Other media types remain 415.
+    // § 10.2.9 Merge / § 10.2.5 Partial Update). Other media types remain 415.
     if (!ok && corRest.in.verb == CorVerbPatch && mime == CorMimeMergePatchJson)
       ok = true;
 
@@ -583,7 +583,7 @@ void corRestProcessRequest(void)
       goto respond;
     }
 
-    // § 6.3.2: 404 ResourceNotFound when the path matches NO route, but
+    // TS 104-176 § 6.3.2: 404 ResourceNotFound when the path matches NO route, but
     // 405 MethodNotAllowed when the path is registered for some other
     // verb. The Allow: header lists the verbs that ARE allowed on this
     // path (RFC 7231 § 7.4.1).
@@ -668,7 +668,7 @@ void corRestProcessRequest(void)
 
       if (bit == 0 || (bit & supported) == 0)
       {
-        // § 6.3.20: an unknown query parameter is an InvalidRequest, not
+        // TS 104-176 § 6.3.6: an unknown query parameter is an InvalidRequest, not
         // BadRequestData (which the spec reserves for semantic errors in
         // the NGSI-LD payload).
         corRestProblem(400, COR_REST_ERROR_INVALID_REQ, "Invalid Request",
@@ -710,7 +710,7 @@ void corRestProcessRequest(void)
   {
     if (corRest.in.payload != NULL && corRest.in.requestTree == NULL && textBody == false)
     {
-      // Failed JSON parse: per § 4.9 / § 6.3.4 this is InvalidRequest at 400,
+      // Failed JSON parse: per § 8.3.2 / TS 104-176 § 6.2.2 this is InvalidRequest at 400,
       // not 415 (which is reserved for unsupported Content-Type). A body nested
       // deeper than corJson admits may well be valid JSON - it is not called invalid.
       if (corRest.corJsonP->status == CorJsonMaxDepthExceeded)
@@ -723,7 +723,7 @@ void corRestProcessRequest(void)
     }
     if ((corRest.in.requestTree == NULL) && ((textBody == false) || (corRest.in.payloadSize == 0)))
     {
-      // § 5.5.4: an empty body is "not a valid JSON document" → InvalidRequest.
+      // § 8.2.3: an empty body is "not a valid JSON document" → InvalidRequest.
       corRestProblem(400, COR_REST_ERROR_INVALID_REQ, "Invalid Request", "no payload");
       goto respond;
     }
@@ -766,7 +766,7 @@ void corRestProcessRequest(void)
   }
 
   // Call render hook unconditionally — the renderHook does the
-  // § 6.3.4 Accept-negotiation 406 check, which must override an
+  // TS 104-176 § 6.2.2 Accept-negotiation 406 check, which must override an
   // earlier 4xx (e.g. retrieving a non-existent entity with an
   // unacceptable Accept header should answer 406, not 404).
   // The hook short-circuits its body-formatting work when problemType
@@ -1394,8 +1394,8 @@ bool corRestAsyncFinish(CorRestState* stateP)
 //
 // corRestBodyPolicyCheck -
 //
-// § 6.3.4 — POST / PATCH / PUT to NGSI-LD endpoints must carry Content-Length
-// (411 Length Required, and NO payload). § 6.3.2 — 413 when the announced body
+// TS 104-176 § 6.2.2 — POST / PATCH / PUT to NGSI-LD endpoints must carry Content-Length
+// (411 Length Required, and NO payload). TS 104-176 § 6.3.2 — 413 when the announced body
 // exceeds the broker cap. Non-NGSI-LD endpoints (e.g. /admin/*) are outside the
 // spec's scope and accept bodyless POSTs.
 //
@@ -1411,7 +1411,7 @@ void corRestBodyPolicyCheck(const char* url, const char* clHeader)
 
   if (clHeader == NULL)
   {
-    // § 6.3.4 — just a 411 status, no body.
+    // TS 104-176 § 6.2.2 — just a 411 status, no body.
     corRest.out.httpStatusCode      = 411;
     corRest.in.contentLengthMissing = true;
     return;
@@ -1474,11 +1474,11 @@ int corRestResponseHeaderVBuild(CorRestKeyValue* hv, int max)
       HDR_ADD("Content-Type", ct);
   }
 
-  // § 6.3.6 Prefer / Preference-Applied: when the client sent a
+  // TS 104-176 § 6.2.3 Prefer / Preference-Applied: when the client sent a
   // "Prefer: ngsi-ld=<x>" header, echo "Preference-Applied: ngsi-ld=<our-version>"
   // so they know what spec version the response body conforms to.
   // We respond with our supported version regardless of <x> — full
-  // degradation per § 4.3.6.8 is not implemented. The version is major.minor:
+  // degradation per § 9.5.3 is not implemented. The version is major.minor:
   // TS 104 176 annex A.2.5.3 gives "ngsi-ld=1.3".
   for (int hi = 0; hi < corRest.in.httpHeaderCount; hi++)
   {
