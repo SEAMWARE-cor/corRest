@@ -2233,18 +2233,36 @@ bool corRestCorWait(CorRestCorCall* callP, CorRestCorResponse* respP, const char
 
   memset(respP, 0, sizeof(CorRestCorResponse));
 
+  //
+  // Past the deadline, what has already arrived is still an answer in time: a caller that starts several calls and
+  // then waits for each (a fan-out) may come to this one late - a slow start of another call - with its response
+  // sitting in the socket. So the deadline does not end the wait at once: the connection is read without waiting,
+  // frame after frame, as long as there is something to read.
+  //
+  bool late     = false;
+  bool lastRead = true;
+
   while (callP->done == false)
   {
     int remaining = (int) (callP->deadline - nowMs());
 
     if (remaining <= 0)
-      break;
+    {
+      if ((late == true) && (lastRead == false))
+        break;
+
+      late      = true;
+      remaining = 0;
+    }
 
     //
     // Another coroutine has the read turn: it hands this call its response - or the turn
     //
     if (mP->reading == true)
     {
+      if (late == true)                              // no waiting for the turn past the deadline
+        break;
+
       if (corCoCurrent() == NULL)                    // the loop itself, on a connection its coroutines read: cannot wait for them
         break;
 
@@ -2294,6 +2312,7 @@ bool corRestCorWait(CorRestCorCall* callP, CorRestCorResponse* respP, const char
     if (ready == true)
       readFrame(mP);
 
+    lastRead    = ready;
     mP->reading = false;
     corRestP    = savedP;
   }
