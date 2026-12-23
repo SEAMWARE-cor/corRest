@@ -76,8 +76,8 @@ typedef struct CorRestState
   int                     payloadBufSize;
 
   // Request timing
-  uint64_t                requestStartTime;      // CLOCK_REALTIME microseconds (for timestamps)
-  uint64_t                requestStartTimeMono;  // CLOCK_MONOTONIC microseconds (for duration metrics)
+  uint64_t                requestStartTime;      // CLOCK_REALTIME nanoseconds (for timestamps)
+  uint64_t                requestStartTimeMono;  // CLOCK_MONOTONIC nanoseconds (for duration metrics)
 
   // User-defined context
   void*                   userData;
