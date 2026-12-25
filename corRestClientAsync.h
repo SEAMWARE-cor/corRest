@@ -50,6 +50,41 @@ extern int corRestClientAsyncInit(int threadN, int inFlightMax, int queueMax);
 
 // -----------------------------------------------------------------------------
 //
+// corRestClientAsyncInitLocal - start the sender with no thread of its own: on the event loop of the built-in
+// HTTP server (corRestClientAsyncHere), as a coroutine of it - the same queue, order keys and limits, without the
+// hand-over from one thread to another. For a server of one loop on one CPU, where a thread of its own would only
+// share the CPU with the loop. A request handed over by the loop itself is started at once; one from any other
+// thread waits in the queue as with the threads. 0 ok, -1 an error
+//
+// corRestClientAsyncStop then finishes what the sender holds on the loop, which must still run: call it before
+// the HTTP server is stopped. What a loop stopped first never started is answered as failed (rc -1).
+//
+extern int corRestClientAsyncInitLocal(int inFlightMax, int queueMax);
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestClientAsyncHere - the calling thread is an event loop (corRestCoLoopInit done): the local sender, if it
+// has none yet, runs on it - called by the built-in server's loops as they start; nothing without a local sender
+//
+extern void corRestClientAsyncHere(void);
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestClientAsyncFull - the sender on the HTTP loop (corRestClientAsyncInitLocal) holds --notifyQueue: a
+// request handed over now waits for room. The built-in server then holds the connection of a request whose
+// post-response phase starts (corHttpHold) until that phase ends - the client that brings more waits, as all of
+// them do when a sender thread is full. false for the sender threads, and with no sender.
+//
+extern bool corRestClientAsyncFull(void);
+
+
+
+// -----------------------------------------------------------------------------
+//
 // corRestClientAsyncOn - the sender is running
 //
 extern bool corRestClientAsyncOn(void);
