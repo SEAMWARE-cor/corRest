@@ -94,9 +94,13 @@ typedef struct AsyncLoop
 //
 // RoomWait - local: a coroutine of the loop parked (corCoLoopPark) until the sender has room - on its stack
 //
+// An answered request hands its place to the first one parked (granted): a request arriving meanwhile cannot take
+// it, and none parked waits behind those arriving after it
+//
 typedef struct RoomWait
 {
   void*            handle;                       // corCoLoopWake's - NULL once woken
+  bool             granted;                      // woken with the place of an answered request
   struct RoomWait* next;
 } RoomWait;
 
@@ -224,14 +228,34 @@ static void jobRun(void* arg)
     }
   }
 
+  //
+  // Its place: to the first coroutine of the loop parked for room (local), else freed
+  //
+  RoomWait* grantP = NULL;
+
   pthread_mutex_lock(&lP->mutex);
-  lP->outstanding -= 1;
+  if ((lP->local == true) && (lP->roomHead != NULL) && (lP->stopping == false))
+  {
+    grantP       = lP->roomHead;
+    lP->roomHead = grantP->next;
+    if (lP->roomHead == NULL)
+      lP->roomTail = NULL;
+    grantP->next    = NULL;
+    grantP->granted = true;
+  }
+  else
+    lP->outstanding -= 1;
   bool waiting = (lP->head != NULL);
   pthread_cond_signal(&lP->room);
   pthread_mutex_unlock(&lP->mutex);
 
-  if (lP->local == true)                         // a coroutine of the loop parked for room: its turn
-    roomWake(lP, false);
+  if ((grantP != NULL) && (grantP->handle != NULL))
+  {
+    void* handle = grantP->handle;
+
+    grantP->handle = NULL;
+    corCoLoopWake(handle);
+  }
 
   if ((waiting == true) || (ready == true))      // room for one more on its way: the loop starts it
     corEventfdSignal(lP->wakeFd);
@@ -565,7 +589,7 @@ bool corRestClientAsyncFull(void)
   AsyncLoop* lP = &loopV[0];
 
   pthread_mutex_lock(&lP->mutex);
-  bool full = (lP->outstanding >= queueMax) && (lP->stopping == false) && (lP->ended == false);
+  bool full = ((lP->outstanding >= queueMax) || (lP->roomHead != NULL)) && (lP->stopping == false) && (lP->ended == false);
   pthread_mutex_unlock(&lP->mutex);
 
   return full;
@@ -668,11 +692,14 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
 
   //
   // Room: another thread waits for the loop to make it. On the local sender's own loop the coroutine parks, the
-  // loop running its requests meanwhile, until a request of the sender is answered (one woken per answer, first
-  // come first); on that loop's own stack, where nothing can wait, the request is not handed over (sent by the
-  // caller)
+  // loop running its requests meanwhile, behind those already parked, until an answered request hands it its place
+  // (first come first); on that loop's own stack, where nothing can wait, the request is not handed over (sent by
+  // the caller)
   //
-  while ((lP->outstanding >= queueMax) && (lP->stopping == false) && (lP->ended == false))
+  bool granted = false;
+
+  while ((granted == false) && (lP->stopping == false) && (lP->ended == false) &&
+         ((lP->outstanding >= queueMax) || ((onLocalLoop == true) && (lP->roomHead != NULL))))
   {
     if (onLocalLoop == false)
       pthread_cond_wait(&lP->room, &lP->mutex);
@@ -680,7 +707,7 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
       break;
     else
     {
-      RoomWait      rw     = { NULL, NULL };
+      RoomWait      rw     = { NULL, false, NULL };
       CorRestState* savedP = corRestP;
 
       if (lP->roomTail == NULL)
@@ -693,6 +720,7 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
       int w = corCoLoopPark(&rw.handle, -1);
       corRestP = savedP;
       pthread_mutex_lock(&lP->mutex);
+      granted = rw.granted;
 
       if (rw.handle != NULL)                     // not woken (the loop is stopping): out of the list
       {
@@ -719,8 +747,10 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
     }
   }
 
-  if ((lP->stopping == true) || (lP->ended == true) || (lP->outstanding >= queueMax))
+  if ((lP->stopping == true) || (lP->ended == true) || ((granted == false) && (lP->outstanding >= queueMax)))
   {
+    if (granted == true)                         // the place it was handed: given back
+      lP->outstanding -= 1;
     pthread_mutex_unlock(&lP->mutex);
     free(jobP);
     return -1;
@@ -731,7 +761,8 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
   else
     lP->tail->next = jobP;
   lP->tail         = jobP;
-  lP->outstanding += 1;
+  if (granted == false)                          // a granted one has the answered request's place
+    lP->outstanding += 1;
 
   pthread_mutex_unlock(&lP->mutex);
 

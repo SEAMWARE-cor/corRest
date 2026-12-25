@@ -74,8 +74,8 @@ extern void corRestClientAsyncHere(void);
 
 // -----------------------------------------------------------------------------
 //
-// corRestClientAsyncFull - the sender on the HTTP loop (corRestClientAsyncInitLocal) holds --notifyQueue: a
-// request handed over now waits for room. The built-in server then holds the connection of a request whose
+// corRestClientAsyncFull - the sender on the HTTP loop (corRestClientAsyncInitLocal) holds --notifyQueue, or
+// requests already wait for room: a request handed over now waits for room, behind them. The built-in server then holds the connection of a request whose
 // post-response phase starts (corHttpHold) until that phase ends - the client that brings more waits, as all of
 // them do when a sender thread is full. false for the sender threads, and with no sender.
 //
