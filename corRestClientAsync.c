@@ -13,14 +13,17 @@
 #include <unistd.h>                              // read, close
 #include <errno.h>                               // errno, EINTR
 #include <pthread.h>                             // pthread_*
+#include <poll.h>                                // POLLIN
+#include <time.h>                                // clock_gettime, struct timespec
 
 #include "corBase/corLinux.h"                    // epoll_create1, epoll_ctl, epoll_wait, eventfd, corEventfdSignal (macOS: kqueue, a pipe)
 #include "corBase/corCo.h"                       // corCoCreate
-#include "corBase/corCoLoop.h"                   // corCoLoopEvent, corCoLoopExpire, corCoLoopResume, corCoLoopTimeoutMs
+#include "corBase/corCoLoop.h"                   // corCoLoopEvent, corCoLoopExpire, corCoLoopResume, corCoLoopTimeoutMs, corCoLoopWait
 #include "corLog/corLog.h"                       // COR_E
 
 #include "corRest/corRestWait.h"                 // corRestCoLoopInit
 #include "corRest/corRestClient.h"               // corRestClientRequestInit, corRestClientSend, ...
+#include "corRest/corRest.h"                     // corRestP
 #include "corRest/corRestClientAsync.h"          // own interface
 
 
@@ -78,13 +81,32 @@ typedef struct AsyncLoop
   AsyncJob*        readyTail;
   AsyncKey*        keyV[KEY_BUCKETS];            // the keys with a request on its way - the loop's thread only
   bool             stopping;
+  bool             local;                        // no thread of its own: a coroutine of an event loop (corRestClientAsyncInitLocal)
+  bool             attached;                     // local: its event loop has started it (corRestClientAsyncHere)
+  bool             ended;                        // local: its coroutine has ended - nothing more is started
+  struct RoomWait* roomHead;                     // local: the coroutines of its loop parked for room, first come first
+  struct RoomWait* roomTail;
 } AsyncLoop;
+
+
+
+// -----------------------------------------------------------------------------
+//
+// RoomWait - local: a coroutine of the loop parked (corCoLoopPark) until the sender has room - on its stack
+//
+typedef struct RoomWait
+{
+  void*            handle;                       // corCoLoopWake's - NULL once woken
+  struct RoomWait* next;
+} RoomWait;
 
 static AsyncLoop*    loopV     = NULL;
 static int           loopN     = 0;
 static int           queueMax  = 0;
 static int           inFlightMax = 0;
 static unsigned int  nextLoop  = 0;              // round robin over the loops
+
+static __thread bool onLocalLoop = false;        // this thread is the event loop the local sender runs on
 
 
 
@@ -116,6 +138,32 @@ static AsyncKey** keyLookup(AsyncLoop* lP, void* key)
 // jobRun - one request, in a coroutine of the loop: sent, its answer handed to the caller's function
 //
 // A request with an order key: the next one of its key, if any, is made ready - the loop starts it
+//
+static void roomWake(AsyncLoop* lP, bool all)
+{
+  while (lP->roomHead != NULL)
+  {
+    RoomWait* rP = lP->roomHead;
+
+    lP->roomHead = rP->next;
+    if (lP->roomHead == NULL)
+      lP->roomTail = NULL;
+
+    rP->next = NULL;
+    if (rP->handle != NULL)
+      corCoLoopWake(rP->handle);
+    rP->handle = NULL;
+
+    if (all == false)
+      break;
+  }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// jobRun -
 //
 static void jobRun(void* arg)
 {
@@ -182,6 +230,9 @@ static void jobRun(void* arg)
   pthread_cond_signal(&lP->room);
   pthread_mutex_unlock(&lP->mutex);
 
+  if (lP->local == true)                         // a coroutine of the loop parked for room: its turn
+    roomWake(lP, false);
+
   if ((waiting == true) || (ready == true))      // room for one more on its way: the loop starts it
     corEventfdSignal(lP->wakeFd);
 }
@@ -198,10 +249,18 @@ static void jobStart(AsyncLoop* lP, AsyncJob* jobP)
 
   CorCo* coP = corCoCreate(jobRun, jobP);
 
+  //
+  // The local sender starts it from whatever runs on its loop - a request's coroutine among them, whose
+  // request stays bound to the thread across the resume (the loop's resume hook unbinds it)
+  //
+  CorRestState* savedP = corRestP;
+
   if (coP != NULL)
     corCoLoopResume(coP);
   else
     jobRun(jobP);                                // out of coroutine stacks: here, its waits a poll() each
+
+  corRestP = savedP;
 }
 
 
@@ -388,6 +447,134 @@ int corRestClientAsyncInit(int threadN, int inFlightMaxArg, int queueMaxArg)
 
 // -----------------------------------------------------------------------------
 //
+// localLoop - the local sender: a coroutine of the event loop that started it (corRestClientAsyncHere), in place
+// of a thread - the same queue, keys and limits, its wake-up eventfd waited for by corCoLoopWait
+//
+// It ends when the sender is stopped and nothing is outstanding any more, or when the event loop stops (the
+// wait cancelled): what is still on its way is then cancelled with the loop's other coroutines, and what was
+// never started is answered by corRestClientAsyncStop, as failed.
+//
+static void localLoop(void* arg)
+{
+  AsyncLoop* lP = (AsyncLoop*) arg;
+
+  while (true)
+  {
+    loopDrain(lP);
+
+    pthread_mutex_lock(&lP->mutex);
+    bool done = (lP->stopping == true) && (lP->outstanding == 0);
+    pthread_mutex_unlock(&lP->mutex);
+
+    if (lP->stopping == true)                    // stopped: no one waits for room any more
+      roomWake(lP, true);
+
+    if (done == true)
+      break;
+
+    if (corCoLoopWait(lP->wakeFd, POLLIN, -1, NULL) < 0)
+      break;
+  }
+
+  roomWake(lP, true);
+
+  pthread_mutex_lock(&lP->mutex);
+  lP->ended = true;
+  pthread_cond_broadcast(&lP->room);
+  pthread_mutex_unlock(&lP->mutex);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestClientAsyncInitLocal -
+//
+int corRestClientAsyncInitLocal(int inFlightMaxArg, int queueMaxArg)
+{
+  if ((inFlightMaxArg < 1) || (queueMaxArg < inFlightMaxArg) || (loopV != NULL))
+    return -1;
+
+  loopV = (AsyncLoop*) calloc(1, sizeof(AsyncLoop));
+  if (loopV == NULL)
+    return -1;
+
+  inFlightMax = inFlightMaxArg;
+  queueMax    = queueMaxArg;
+
+  AsyncLoop* lP = &loopV[0];
+
+  lP->local   = true;
+  lP->epollFd = -1;
+  lP->wakeFd  = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+
+  if (lP->wakeFd < 0)
+  {
+    COR_E("async client: eventfd: %s", strerror(errno));
+    return -1;
+  }
+
+  pthread_mutex_init(&lP->mutex, NULL);
+  pthread_cond_init(&lP->room, NULL);
+
+  loopN = 1;
+  return 0;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestClientAsyncHere -
+//
+void corRestClientAsyncHere(void)
+{
+  if ((loopN != 1) || (loopV[0].local == false) || (loopV[0].attached == true))
+    return;
+
+  AsyncLoop* lP  = &loopV[0];
+  CorCo*     coP = corCoCreate(localLoop, lP);
+
+  if (coP == NULL)
+  {
+    COR_E("async client: no coroutine for the local sender - the notifications are sent by the threads that have them");
+    pthread_mutex_lock(&lP->mutex);
+    lP->stopping = true;
+    lP->ended    = true;
+    pthread_cond_broadcast(&lP->room);
+    pthread_mutex_unlock(&lP->mutex);
+    return;
+  }
+
+  lP->attached = true;
+  onLocalLoop  = true;
+  corCoLoopResume(coP);                          // drains what was handed over before, then waits for its eventfd
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestClientAsyncFull -
+//
+bool corRestClientAsyncFull(void)
+{
+  if ((loopN != 1) || (loopV[0].local == false))
+    return false;
+
+  AsyncLoop* lP = &loopV[0];
+
+  pthread_mutex_lock(&lP->mutex);
+  bool full = (lP->outstanding >= queueMax) && (lP->stopping == false) && (lP->ended == false);
+  pthread_mutex_unlock(&lP->mutex);
+
+  return full;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // corRestClientAsyncOn -
 //
 bool corRestClientAsyncOn(void)
@@ -479,10 +666,60 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
 
   pthread_mutex_lock(&lP->mutex);
 
-  while ((lP->outstanding >= queueMax) && (lP->stopping == false))
-    pthread_cond_wait(&lP->room, &lP->mutex);
+  //
+  // Room: another thread waits for the loop to make it. On the local sender's own loop the coroutine parks, the
+  // loop running its requests meanwhile, until a request of the sender is answered (one woken per answer, first
+  // come first); on that loop's own stack, where nothing can wait, the request is not handed over (sent by the
+  // caller)
+  //
+  while ((lP->outstanding >= queueMax) && (lP->stopping == false) && (lP->ended == false))
+  {
+    if (onLocalLoop == false)
+      pthread_cond_wait(&lP->room, &lP->mutex);
+    else if (corCoCurrent() == NULL)
+      break;
+    else
+    {
+      RoomWait      rw     = { NULL, NULL };
+      CorRestState* savedP = corRestP;
 
-  if (lP->stopping == true)
+      if (lP->roomTail == NULL)
+        lP->roomHead = &rw;
+      else
+        lP->roomTail->next = &rw;
+      lP->roomTail = &rw;
+
+      pthread_mutex_unlock(&lP->mutex);
+      int w = corCoLoopPark(&rw.handle, -1);
+      corRestP = savedP;
+      pthread_mutex_lock(&lP->mutex);
+
+      if (rw.handle != NULL)                     // not woken (the loop is stopping): out of the list
+      {
+        RoomWait** rPP = &lP->roomHead;
+        RoomWait*  prevP = NULL;
+
+        while ((*rPP != NULL) && (*rPP != &rw))
+        {
+          prevP = *rPP;
+          rPP   = &(*rPP)->next;
+        }
+
+        if (*rPP == &rw)
+        {
+          *rPP = rw.next;
+          if (lP->roomTail == &rw)
+            lP->roomTail = prevP;
+        }
+        rw.handle = NULL;
+      }
+
+      if (w != 1)                                // the loop is stopping: no waiting any more
+        break;
+    }
+  }
+
+  if ((lP->stopping == true) || (lP->ended == true) || (lP->outstanding >= queueMax))
   {
     pthread_mutex_unlock(&lP->mutex);
     free(jobP);
@@ -498,8 +735,100 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
 
   pthread_mutex_unlock(&lP->mutex);
 
-  corEventfdSignal(lP->wakeFd);
+  //
+  // On the local sender's own loop: started right here, after what was handed over before it - no eventfd,
+  // no thread switch
+  //
+  if ((onLocalLoop == true) && (lP->local == true))
+    loopDrain(lP);
+  else
+    corEventfdSignal(lP->wakeFd);
+
   return 0;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// jobsFailed - a list of jobs never started, each answered as failed (rc -1, no response) and freed
+//
+static void jobsFailed(AsyncJob* jobP)
+{
+  while (jobP != NULL)
+  {
+    AsyncJob*             nextP = jobP->next;
+    CorRestClientResponse resp;
+
+    memset(&resp, 0, sizeof(resp));
+    jobP->doneF(jobP->ctx, -1, &resp);
+    free(jobP);
+    jobP = nextP;
+  }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// localStop - the local sender stopped: what it holds is finished on its loop, which still runs (the caller stops
+// the event loop after this), each request with its timeout; what its loop never started - the loop stopped
+// first - is answered here, as failed
+//
+static void localStop(AsyncLoop* lP)
+{
+  pthread_mutex_lock(&lP->mutex);
+  lP->stopping = true;
+  pthread_cond_broadcast(&lP->room);
+  pthread_mutex_unlock(&lP->mutex);
+
+  corEventfdSignal(lP->wakeFd);
+
+  pthread_mutex_lock(&lP->mutex);
+  while ((lP->attached == true) && (lP->ended == false))
+  {
+    struct timespec ts;
+
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 100 * 1000 * 1000;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+
+    pthread_cond_timedwait(&lP->room, &lP->mutex, &ts);
+  }
+
+  AsyncJob* listV[2] = { lP->head, lP->readyHead };   // never started: handed over, and a key's next made ready
+
+  lP->head      = NULL;
+  lP->tail      = NULL;
+  lP->readyHead = NULL;
+  lP->readyTail = NULL;
+  pthread_mutex_unlock(&lP->mutex);
+
+  for (int lx = 0; lx < 2; lx++)
+    jobsFailed(listV[lx]);
+
+  for (int bx = 0; bx < KEY_BUCKETS; bx++)       // a key's requests behind the one on its way
+  {
+    AsyncKey* kP = lP->keyV[bx];
+
+    while (kP != NULL)
+    {
+      AsyncKey* nextP = kP->next;
+
+      jobsFailed(kP->waitHead);
+      free(kP);
+      kP = nextP;
+    }
+    lP->keyV[bx] = NULL;
+  }
+
+  if (lP->running > 0)
+    COR_W("async client: %d notification(s) on their way when the event loop stopped - never answered", lP->running);
+
+  corEventfdClose(lP->wakeFd);
+  free(loopV);
+  loopV = NULL;
+  loopN = 0;
 }
 
 
@@ -510,6 +839,12 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
 //
 void corRestClientAsyncStop(void)
 {
+  if ((loopN == 1) && (loopV[0].local == true))
+  {
+    localStop(&loopV[0]);
+    return;
+  }
+
   for (int ix = 0; ix < loopN; ix++)
   {
     AsyncLoop* lP = &loopV[ix];

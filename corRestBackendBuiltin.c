@@ -79,6 +79,7 @@
 #include "corBase/corCo.h"                       // corCoCreate
 #include "corBase/corCoLoop.h"                   // corCoLoopResume, corCoLoopCancel, corCoLoopPending, corCoLoopExpire
 #include "corRest/corRestWait.h"                 // corRestCoLoopInit
+#include "corRest/corRestClientAsync.h"          // corRestClientAsyncHere
 #include "corRest/CorRestState.h"         // CorRestState, corRest
 #include "corRest/corRestStateInit.h"     // corRestStateInit, corRestUrlPathNormalize
 #include "corRest/corRestHooks.h"         // CorRestHook, ...
@@ -573,6 +574,71 @@ static void httpRequestCb(CorHttpConn* connP)
 
 // -----------------------------------------------------------------------------
 //
+// Held - a post-response phase whose connection is held (corHttpHold) until it ends: the request's state and
+// its connection. A list of all the loops', as long as the connections held at most; the phase may end on a
+// worker. heldN: none held - a phase's end looks no further
+//
+typedef struct Held
+{
+  CorRestState*  stateP;
+  CorHttpConn*   connP;
+  struct Held*   next;
+} Held;
+
+static Held*            heldList  = NULL;
+static int              heldN     = 0;
+static pthread_mutex_t  heldMutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void heldAdd(CorRestState* stateP, CorHttpConn* connP)
+{
+  Held* hP = (Held*) malloc(sizeof(Held));
+
+  if (hP == NULL)                   // no room to remember it: not held after all
+  {
+    corHttpHoldEnd(connP);
+    return;
+  }
+
+  hP->stateP = stateP;
+  hP->connP  = connP;
+
+  pthread_mutex_lock(&heldMutex);
+  hP->next = heldList;
+  heldList = hP;
+  __atomic_add_fetch(&heldN, 1, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&heldMutex);
+}
+
+static CorHttpConn* heldTake(CorRestState* stateP)
+{
+  if (__atomic_load_n(&heldN, __ATOMIC_ACQUIRE) == 0)
+    return NULL;
+
+  CorHttpConn* connP = NULL;
+
+  pthread_mutex_lock(&heldMutex);
+  for (Held** hPP = &heldList; *hPP != NULL; hPP = &(*hPP)->next)
+  {
+    if ((*hPP)->stateP == stateP)
+    {
+      Held* hP = *hPP;
+
+      *hPP  = hP->next;
+      connP = hP->connP;
+      free(hP);
+      __atomic_sub_fetch(&heldN, 1, __ATOMIC_RELEASE);
+      break;
+    }
+  }
+  pthread_mutex_unlock(&heldMutex);
+
+  return connP;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // httpRequestDone - the response is on the wire; the request state can go
 //
 // corHttp calls this on the LOOP thread after the last byte of the response has
@@ -618,6 +684,14 @@ static void httpRequestDone(CorHttpConn* connP)
   }
 
   //
+  // The notification sender on this loop full: the connection is not read again until this phase ends - a
+  // client whose writes notify faster than the receivers take them waits, as with a sender thread (which
+  // stops the whole loop), and the phases waiting for room are as many as the connections at most
+  //
+  if ((corRestClientAsyncFull() == true) && (corHttpHold(connP) == true))
+    heldAdd(stateP, connP);
+
+  //
   // ...or as a coroutine of this loop, which yields where the phase waits (a notification's POST).
   // Started right here - this may be inside the request's own coroutine (it answered through
   // corHttpResumeHere), and a coroutine resumed from a coroutine yields back to it: the connection's
@@ -649,6 +723,8 @@ static void httpRequestDone(CorHttpConn* connP)
 //
 void corRestBackendFinish(CorRestState* stateP)
 {
+  CorHttpConn* heldConnP = heldTake(stateP);
+
   corRestP = stateP;
 
   // Post-response hook BEFORE releasing the arena, so deferred work (the
@@ -663,6 +739,9 @@ void corRestBackendFinish(CorRestState* stateP)
   free(stateP);
 
   corRestP = NULL;                  // no dangling pointer to freed state on this thread
+
+  if (heldConnP != NULL)            // its connection held for this phase (httpRequestDone): read again
+    corHttpHoldEnd(heldConnP);
 }
 
 
@@ -729,6 +808,7 @@ static void* serveThread(void* serverP)
   // This thread is the loop: a request that waits runs as a coroutine of it (doc/coroutines.md)
   //
   corRestCoLoopInit(((CorHttpServer*) serverP)->epollFd);
+  corRestClientAsyncHere();                           // the notification sender on this loop, when it is local
 
   corHttpServe((CorHttpServer*) serverP);
   coroutinesEnd((CorHttpServer*) serverP);
