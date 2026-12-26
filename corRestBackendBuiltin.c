@@ -546,20 +546,21 @@ static void httpRequestCb(CorHttpConn* connP)
     // A request that may wait (a distributed operation, an @context to download) must not stop
     // every other connection of the loop for its duration - one that waits on nothing runs on the
     // loop instead, see CorRestInlineHook. It runs as a COROUTINE of the loop (doc/coroutines.md):
-    // wherever it waits for a socket it yields, the loop serving the rest. The connection is out of
-    // the loop's epoll meanwhile - the coroutine owns it. A worker only when the loop has as many
-    // coroutines as it takes, or no stack is to be had.
+    // wherever it waits for a socket it yields, the loop serving the rest. The coroutine owns the
+    // connection meanwhile; it stays in the loop's epoll (corHttpSuspendHere - no DEL, no ADD). A
+    // worker only when the loop has as many coroutines as it takes, or no stack is to be had - and then
+    // the connection leaves the epoll (corHttpSuspend), as a worker on another thread needs.
     //
-    corHttpSuspend(connP);
-
     CorCo* coP = ((coRunning < CO_MAX) && (corRestCoroutineAllowed() == true)) ? corCoCreate(requestCoroutine, connP) : NULL;
 
     if (coP == NULL)
     {
+      corHttpSuspend(connP);
       corRestAsyncEnqueue(stateP);                  // suspend BEFORE enqueue - a worker can finish before it returns
       return;
     }
 
+    corHttpSuspendHere(connP);
     coRunning += 1;
     corRestP   = NULL;
     corCoLoopResume(coP);

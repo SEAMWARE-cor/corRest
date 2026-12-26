@@ -17,8 +17,9 @@
 // everything else meanwhile - the hook the scheduler installs with corRestCoWaitSet.
 //
 // Never call it with a lock held: inside a coroutine it yields, and another coroutine of the same
-// thread that wants that lock would wait for ever.
+// thread that wants that lock would wait for ever - unless that lock is taken with corRestMutexLock.
 //
+#include <pthread.h>                                // pthread_mutex_t
 
 
 
@@ -54,5 +55,18 @@ extern void corRestCoWaitSet(CorRestCoWaitFunction fn);
 // the thread - is the coroutine's own across a yield and nobody's on the loop between them.
 //
 extern void corRestCoLoopInit(int epollFd);
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestMutexLock / corRestPark - corBase's corCoMutexLock / corCoLoopPark with the request bound to the thread
+// (corRestP) kept across the wait, as corRestWaitFd keeps it: the loop and the other coroutines of the thread
+// rebind it meanwhile. For a section that holds a mutex across a wait (a database call), and for a coroutine
+// that waits for its turn (a free client of a pool). corRestPark answers as corCoLoopPark: 1 woken, 0 the
+// time ran out, -1 not in a coroutine of a loop.
+//
+extern void corRestMutexLock(pthread_mutex_t* mutexP);
+extern int  corRestPark(void** handleP, int timeoutMs);
 
 #endif  // CORREST_CORRESTWAIT_H_
