@@ -13,7 +13,7 @@
 #include <time.h>                                   // clock_gettime
 
 #include "corBase/corCo.h"                          // corCoCurrent
-#include "corBase/corCoLoop.h"                      // corCoLoopInit, corCoLoopWait, corCoLoopResumeHookSet
+#include "corBase/corCoLoop.h"                      // corCoLoopInit, corCoLoopWait, corCoLoopResumeHookSet, corCoMutexLock, corCoLoopPark
 #include "corRest/corRest.h"                        // corRestP
 
 #include "corRest/corRestWait.h"                    // Own interface
@@ -102,6 +102,35 @@ static int coWaitBound(int fd, short events, int timeoutMs, short* reventsP)
 static void coUnbind(void)
 {
   corRestP = NULL;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestMutexLock -
+//
+void corRestMutexLock(pthread_mutex_t* mutexP)
+{
+  CorRestState* savedP = corRestP;
+
+  corCoMutexLock(mutexP);
+  corRestP = savedP;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestPark -
+//
+int corRestPark(void** handleP, int timeoutMs)
+{
+  CorRestState* savedP = corRestP;
+  int           r      = corCoLoopPark(handleP, timeoutMs);
+
+  corRestP = savedP;
+  return r;
 }
 
 
