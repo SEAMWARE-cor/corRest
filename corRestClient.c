@@ -11,10 +11,12 @@
 
 #include <stdio.h>                               // snprintf
 #include <stdlib.h>                              // calloc, malloc, free
-#include <string.h>                              // memset, memcmp, memcpy, strlen, strcmp, strcasecmp, strncasecmp, strncmp, strerror
+#include <string.h>                              // memset, memchr, memcpy, strlen, strcmp, strcspn, strspn, strerror
 #include <stdbool.h>                             // bool, true, false
 #include <unistd.h>                              // close, read, write
-#include <errno.h>                               // errno
+#include <errno.h>                               // errno, EAGAIN, ENOMEM
+#include <limits.h>                              // INT_MAX
+#include <strings.h>                             // strcasecmp, strncasecmp
 #include <fcntl.h>                               // fcntl
 #include <poll.h>                                // poll
 #include <sys/socket.h>                          // socket, connect, getsockopt, send, MSG_NOSIGNAL
@@ -34,14 +36,6 @@
 #include "corTree/CorNode.h"                     // CorNode
 #include "corJson/corJsonRender.h"               // corJsonFastRender
 #include "corJson/corJsonRenderSize.h"           // corJsonFastRenderSize
-
-
-
-// -----------------------------------------------------------------------------
-//
-// Global pool instance
-//
-static bool        tlsInited = false;
 
 
 
@@ -93,8 +87,10 @@ int corRestClientInit(int maxIdleConns, int idleTimeoutSec, const char* userAgen
 // corRestClientUrlParse - Parse URL into scheme, host, port, path
 //
 // Parses "http://host:port/path" and "https://host:port/path" by scanning
-// the string directly.  Default port 80 for http, 443 for https.
-// The port is digits only, 1-65535 - "host:9026x", "host:", "host:99999" are malformed.
+// the string directly.  Default port 80 for http, 443 for https. The scheme in any case.
+// An IPv6 address is in brackets in the URL - req->host has it without them.
+// The port is digits only, 1-65535 - "host:9026x", "host:", "host:99999" are malformed, as is a control
+// character (a line break in the path would end the request line).
 //
 int corRestClientUrlParse(CorRestClientRequest* req)
 {
@@ -103,14 +99,20 @@ int corRestClientUrlParse(CorRestClientRequest* req)
   if (url == NULL)
     return CORR_ERR_URL;
 
+  for (const char* c = url; *c != 0; c++)
+  {
+    if (((unsigned char) *c < 0x20) || (*c == 0x7f))
+      return CORR_ERR_URL;
+  }
+
   // Parse scheme
-  if (strncmp(url, "https://", 8) == 0)
+  if (strncasecmp(url, "https://", 8) == 0)
   {
     memcpy(req->scheme, "https", 6);
     url += 8;
     req->port = 443;
   }
-  else if (strncmp(url, "http://", 7) == 0)
+  else if (strncasecmp(url, "http://", 7) == 0)
   {
     memcpy(req->scheme, "http", 5);
     url += 7;
@@ -123,20 +125,31 @@ int corRestClientUrlParse(CorRestClientRequest* req)
 
   // Parse host[:port]
   const char* hostStart = url;
-  const char* p         = url;
+  const char* p         = &url[strcspn(url, "/?#")];
+  const char* hostEnd;
+  const char* colon;
 
-  while (*p != '\0' && *p != '/' && *p != '?')
-    p++;
+  if (*url == '[')
+  {
+    ++hostStart;
+    hostEnd = (const char*) memchr(hostStart, ']', p - hostStart);
+    if ((hostEnd == NULL) || ((&hostEnd[1] != p) && (hostEnd[1] != ':')))
+      return CORR_ERR_URL;
+    colon = (&hostEnd[1] == p)? NULL : &hostEnd[1];
+  }
+  else
+  {
+    colon   = (const char*) memchr(hostStart, ':', p - hostStart);
+    hostEnd = (colon != NULL)? colon : p;
+  }
 
-  int hostPortLen = (int)(p - hostStart);
+  int hostLen = (int) (hostEnd - hostStart);
 
-  const char* colon = (const char*)memchr(hostStart, ':', hostPortLen);
+  if ((hostLen <= 0) || (hostLen >= (int) sizeof(req->host)))
+    return CORR_ERR_URL;
+
   if (colon != NULL)
   {
-    int hostLen = (int)(colon - hostStart);
-    if (hostLen <= 0 || hostLen >= (int)sizeof(req->host))
-      return CORR_ERR_URL;
-
     long port = 0;
     for (const char* d = colon + 1; d < p; d++)
     {
@@ -149,18 +162,11 @@ int corRestClientUrlParse(CorRestClientRequest* req)
     if (port == 0)                               // "host:" or "host:0"
       return CORR_ERR_URL;
 
-    memcpy(req->host, hostStart, hostLen);
-    req->host[hostLen] = '\0';
     req->port = (unsigned short)port;
   }
-  else
-  {
-    if (hostPortLen <= 0 || hostPortLen >= (int)sizeof(req->host))
-      return CORR_ERR_URL;
 
-    memcpy(req->host, hostStart, hostPortLen);
-    req->host[hostPortLen] = '\0';
-  }
+  memcpy(req->host, hostStart, hostLen);
+  req->host[hostLen] = '\0';
 
   // Parse path
   req->path = (*p == '/' || *p == '?') ? (char*)p : (char*)"/";
@@ -192,13 +198,16 @@ void corRestClientRequestInit(CorRestClientRequest* req, CorRestVerb verb, const
 
 // -----------------------------------------------------------------------------
 //
-// corRestClientRequestHeader - Add a header to the request
+// corRestClientRequestHeader - Add a header to the request (a NULL value: an empty one; a NULL name: none)
 //
 void corRestClientRequestHeader(CorRestClientRequest* req, const char* name, const char* value)
 {
+  if (name == NULL)
+    return;
+
   if (req->headerCount >= req->headerSize)
   {
-    int newSize = req->headerSize + COR_REST_KV_GROW_SIZE;
+    int newSize = req->headerSize * 2;
     CorRestKeyValue* newV;
 
     if (req->allocP != NULL)
@@ -405,26 +414,29 @@ static int connWrite(CorRestClientConn* conn, const char* buf, int len)
 
 // -----------------------------------------------------------------------------
 //
-// connWriteAll - Write all bytes to connection
+// connWriteAll - Write all bytes to connection; -1: failed (errno), -2: no room for more within timeoutMs
 //
-static int connWriteAll(CorRestClientConn* conn, const char* buf, int len)
+static int connWriteAll(CorRestClientConn* conn, const char* buf, int len, int timeoutMs)
 {
   int totalSent = 0;
 
   while (totalSent < len)
   {
     int n = connWrite(conn, buf + totalSent, len - totalSent);
-    if (n < 0)
+
+    if (n > 0)
     {
-      // a full send buffer: wait until there is room (a yield, inside a coroutine) - not spin
-      if (((errno == EAGAIN) || (errno == EWOULDBLOCK)) && (corRestWaitFd(conn->fd, POLLOUT, 30000, NULL) > 0))
-        continue;
-      return -1;
+      totalSent += n;
+      continue;
     }
-    if (n == 0)
+
+    if ((n == 0) || ((errno != EAGAIN) && (errno != EWOULDBLOCK)))
       return -1;
 
-    totalSent += n;
+    // a full send buffer: wait until there is room (a yield, inside a coroutine) - not spin
+    int r = corRestWaitFd(conn->fd, POLLOUT, timeoutMs, NULL);
+    if (r <= 0)
+      return (r == 0)? -2 : -1;
   }
 
   return totalSent;
@@ -441,10 +453,10 @@ static int connEnsureBuf(CorRestClientConn* conn, int needed)
   if (conn->bufSize - conn->bufLen >= needed)
     return 0;
 
-  int newSize = conn->bufSize * 2;
-  if (newSize < conn->bufLen + needed)
-    newSize = conn->bufLen + needed;
+  if (conn->bufSize > INT_MAX / 2)
+    return -1;                                   // a response over 1 GiB
 
+  int   newSize = conn->bufSize * 2;
   char* newBuf = (char*)realloc(conn->buf, newSize);
   if (newBuf == NULL)
     return -1;
@@ -464,7 +476,10 @@ static int connEnsureBuf(CorRestClientConn* conn, int needed)
 static int connReadMore(CorRestClientConn* conn, int timeoutMs)
 {
   if (connEnsureBuf(conn, 4096) != 0)
+  {
+    errno = ENOMEM;
     return -1;
+  }
 
   int n;
 
@@ -500,88 +515,7 @@ static int connReadMore(CorRestClientConn* conn, int timeoutMs)
 // Forward declarations
 int corRestClientResponseComplete(CorRestClientConn* conn);
 int corRestClientParseResponse(CorRestClientConn* conn, CorRestClientResponse* resp, CorAlloc* allocP);
-
-
-
-// -----------------------------------------------------------------------------
-//
-// buildRequestBuf - Build HTTP request into a buffer
-//
-static int buildRequestBuf(CorRestClientRequest* req, char* buf, int bufSize,
-                           const char* renderedBody, int renderedBodyLen)
-{
-  char* p   = buf;
-  char* end = buf + bufSize;
-  int   n;
-
-  const char* verbStr = corRestVerbToString(req->verb);
-
-#if COR_WITH_CLIENT_PROXY
-  //
-  // Through an http proxy: the absolute URI (RFC 9112 § 3.2.2) - an https request goes through a tunnel, as is
-  //
-  CorRestClientProxyRoute route;
-  bool                    viaProxy = (strcmp(req->scheme, "http") == 0) && corRestClientProxyFor(false, req->host, &route);
-
-  if (viaProxy)
-  {
-    bool v6 = (strchr(req->host, ':') != NULL);
-    n = snprintf(p, end - p, "%s http://%s%s%s:%d%s HTTP/1.1\r\n", verbStr, v6 ? "[" : "", req->host, v6 ? "]" : "", req->port, req->path);
-  }
-  else
-#endif
-  n = snprintf(p, end - p, "%s %s HTTP/1.1\r\n", verbStr, req->path);
-  if (n < 0 || n >= end - p)
-    return -1;
-  p += n;
-
-#if COR_WITH_CLIENT_PROXY
-  if (viaProxy && (route.auth[0] != 0))
-  {
-    n = snprintf(p, end - p, "Proxy-Authorization: %s\r\n", route.auth);
-    if (n < 0 || n >= end - p)
-      return -1;
-    p += n;
-  }
-#endif
-
-  if (req->port == 80 || req->port == 443)
-    n = snprintf(p, end - p, "Host: %s\r\n", req->host);
-  else
-    n = snprintf(p, end - p, "Host: %s:%d\r\n", req->host, req->port);
-  if (n < 0 || n >= end - p)
-    return -1;
-  p += n;
-
-  n = snprintf(p, end - p, "User-Agent: %s\r\n", corRestClientUserAgent);
-  if (n < 0 || n >= end - p)
-    return -1;
-  p += n;
-
-  for (int i = 0; i < req->headerCount; i++)
-  {
-    n = snprintf(p, end - p, "%s: %s\r\n", req->headerV[i].key, req->headerV[i].value);
-    if (n < 0 || n >= end - p)
-      return -1;
-    p += n;
-  }
-
-  int bodyLen = renderedBodyLen;
-  if (bodyLen > 0)
-  {
-    n = snprintf(p, end - p, "Content-Length: %d\r\n", bodyLen);
-    if (n < 0 || n >= end - p)
-      return -1;
-    p += n;
-  }
-
-  if (end - p < 2)
-    return -1;
-  *p++ = '\r';
-  *p++ = '\n';
-
-  return (int)(p - buf);
-}
+int corRestClientRequestRender(CorRestClientRequest* req, const char* body, int bodyLen, char** bufP, char* why, int whyLen);
 
 
 
@@ -624,56 +558,37 @@ static int corRestClientSendOnce(CorRestClientRequest* req, CorRestClientRespons
     renderedBodyLen = req->bodyLen;
   }
 
-  char headerBuf[8192];
-  int  headerLen = buildRequestBuf(req, headerBuf, sizeof(headerBuf),
-                                   renderedBody, renderedBodyLen);
-  if (headerLen < 0)
+  char* sendBuf;
+  char  why[256];
+  int   sendLen = corRestClientRequestRender(req, renderedBody, renderedBodyLen, &sendBuf, why, sizeof(why));
+
+  if (req->bodyJson != NULL)
+    free(renderedBody);
+
+  if (sendLen < 0)
   {
-    if (req->bodyJson != NULL && renderedBody != NULL)
-      free(renderedBody);
-    setError(resp, CORR_ERR_ALLOC, "Request too large for header buffer");
-    return CORR_ERR_ALLOC;
+    setError(resp, sendLen, why);
+    return sendLen;
   }
 
-  if (renderedBody != NULL && renderedBodyLen > 0)
+  int sent = connWriteAll(conn, sendBuf, sendLen, req->requestTimeoutMs);
+
+  free(sendBuf);
+
+  if (sent == -2)
   {
-    int   totalLen = headerLen + renderedBodyLen;
-    char* sendBuf  = (char*)malloc(totalLen);
-
-    if (sendBuf == NULL)
-    {
-      if (req->bodyJson != NULL && renderedBody != NULL)
-        free(renderedBody);
-      setError(resp, CORR_ERR_ALLOC, "Failed to allocate send buffer");
-      return CORR_ERR_ALLOC;
-    }
-
-    memcpy(sendBuf, headerBuf, headerLen);
-    memcpy(sendBuf + headerLen, renderedBody, renderedBodyLen);
-
-    if (req->bodyJson != NULL && renderedBody != NULL)
-      free(renderedBody);
-
-    int sendResult = connWriteAll(conn, sendBuf, totalLen);
-    free(sendBuf);
-
-    if (sendResult < 0)
-    {
-      setError(resp, CORR_ERR_SEND, strerror(errno));
-      return CORR_ERR_SEND;
-    }
+    setError(resp, CORR_ERR_TIMEOUT, "Request timeout: the peer reads nothing");
+    return CORR_ERR_TIMEOUT;
   }
-  else
+  else if (sent < 0)
   {
-    if (connWriteAll(conn, headerBuf, headerLen) < 0)
-    {
-      setError(resp, CORR_ERR_SEND, strerror(errno));
-      return CORR_ERR_SEND;
-    }
+    setError(resp, CORR_ERR_SEND, strerror(errno));
+    return CORR_ERR_SEND;
   }
 
   // Read response
   conn->bufLen = 0;
+  conn->head   = (req->verb == CorVerbHead);
 
   while (1)
   {
@@ -694,7 +609,6 @@ static int corRestClientSendOnce(CorRestClientRequest* req, CorRestClientRespons
 
       if (parseResult == 0)
         return 0;
-      responseInit(resp);   // a parse that failed half-way may have set the status: a truncated response has none
       if (parseResult == -2)
       {
         setError(resp, CORR_ERR_ALLOC, "Failed to allocate the response");
@@ -704,8 +618,10 @@ static int corRestClientSendOnce(CorRestClientRequest* req, CorRestClientRespons
 
     if (r < 0)
     {
-      setError(resp, CORR_ERR_RECV, r == -3 ? "Connection closed" : strerror(errno));
-      return r == -3 ? CORR_ERR_CLOSED : CORR_ERR_RECV;
+      int code = (r == -3)? CORR_ERR_CLOSED : CORR_ERR_RECV;
+
+      setError(resp, code, (r == -3)? "Connection closed" : strerror(errno));
+      return code;
     }
 
     int completeResult = corRestClientResponseComplete(conn);
@@ -718,19 +634,34 @@ static int corRestClientSendOnce(CorRestClientRequest* req, CorRestClientRespons
     }
   }
 
-  int parseResult = corRestClientParseResponse(conn, resp, req->allocP);
-  if (parseResult == -2)
+  if (corRestClientParseResponse(conn, resp, req->allocP) != 0)      // complete, and so well-formed: out of memory
   {
     setError(resp, CORR_ERR_ALLOC, "Failed to allocate the response");
     return CORR_ERR_ALLOC;
   }
-  else if (parseResult != 0)
-  {
-    setError(resp, CORR_ERR_PARSE, "Malformed HTTP response");
-    return CORR_ERR_PARSE;
-  }
 
   return 0;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// connDestroy - Close and free a connection
+//
+static void connDestroy(CorRestClientConn* conn)
+{
+  if (conn == NULL)
+    return;
+
+  if (conn->ssl != NULL)
+    corRestClientTlsClose(conn);
+
+  if (conn->fd >= 0)
+    close(conn->fd);
+
+  free(conn->buf);
+  free(conn);
 }
 
 
@@ -775,44 +706,26 @@ static CorRestClientConn* connCreate(const char* host, unsigned short port, bool
     return NULL;
   }
 
-  conn->fd   = fd;
-  conn->tls  = tls;
-  conn->port = port;
+  conn->fd               = fd;
+  conn->tls              = tls;
+  conn->port             = port;
+  conn->connectTimeoutMs = timeoutMs;
+  conn->keepAlive        = true;
+  conn->bufSize          = 8192;
+  conn->buf              = (char*)malloc(conn->bufSize);
   snprintf(conn->host, sizeof(conn->host), "%s", host);
 
-  conn->bufSize = 8192;
-  conn->buf     = (char*)malloc(conn->bufSize);
   if (conn->buf == NULL)
   {
-    close(fd);
-    free(conn);
+    connDestroy(conn);
     return NULL;
   }
 
-  conn->keepAlive = true;
-
-  if (tls)
+  if (tls && (corRestClientTlsConnect(conn) != 0))
   {
-    if (!tlsInited)
-    {
-      if (corRestClientTlsInit() != 0)
-      {
-        close(fd);
-        free(conn->buf);
-        free(conn);
-        return NULL;
-      }
-      tlsInited = true;
-    }
-
-    if (corRestClientTlsConnect(conn) != 0)
-    {
-      snprintf(why, whyLen, "TLS with %.200s failed", host);
-      close(fd);
-      free(conn->buf);
-      free(conn);
-      return NULL;
-    }
+    snprintf(why, whyLen, "TLS with %.200s failed", host);
+    connDestroy(conn);
+    return NULL;
   }
 
   return conn;
@@ -822,21 +735,39 @@ static CorRestClientConn* connCreate(const char* host, unsigned short port, bool
 
 // -----------------------------------------------------------------------------
 //
-// connDestroy - Close and free a connection
+// redirectUrl - the URL a Location says (RFC 3986 § 4.2, 5.2): absolute, or relative to the request's; malloc'd
 //
-static void connDestroy(CorRestClientConn* conn)
+static char* redirectUrl(const CorRestClientRequest* req, const char* location)
 {
-  if (conn == NULL)
-    return;
+  const char* path    = req->path;
+  int         pathLen = 0;                                             // how much of the request's path stays
+  bool        v6      = (strchr(req->host, ':') != NULL);
+  int         size    = strlen(location) + strlen(path) + sizeof(req->host) + 32;
+  char*       url     = (char*) malloc(size);
 
-  if (conn->ssl != NULL)
-    corRestClientTlsClose(conn);
+  if (url == NULL)
+    return NULL;
 
-  if (conn->fd >= 0)
-    close(conn->fd);
+  int schemeLen = strspn(location, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.");
 
-  free(conn->buf);
-  free(conn);
+  if ((schemeLen > 0) && (location[schemeLen] == ':'))
+    strcpy(url, location);
+  else if ((location[0] == '/') && (location[1] == '/'))
+    snprintf(url, size, "%s:%s", req->scheme, location);
+  else
+  {
+    if (location[0] != '/')
+    {
+      pathLen = strcspn(path, "?#");
+      while ((location[0] != '?') && (pathLen > 0) && (path[pathLen - 1] != '/'))
+        --pathLen;
+    }
+
+    snprintf(url, size, "%s://%s%s%s:%d%.*s%s%s", req->scheme, v6? "[" : "", req->host, v6? "]" : "", req->port, pathLen, path,
+             ((pathLen == 0) && (location[0] != '/'))? "/" : "", location);
+  }
+
+  return url;
 }
 
 
@@ -844,6 +775,9 @@ static void connDestroy(CorRestClientConn* conn)
 // -----------------------------------------------------------------------------
 //
 // sendFollow - Send request, receive response (with redirects and pooling)
+//
+// A connection from the pool that turns out to be closed: the request goes again, on a new one - unless some of
+// its response has come. Then the peer had the request, and it is not sent twice.
 //
 // A redirect's Location is in the response, which the next attempt replaces: the URL is copied to
 // *redirectUrlP first (malloc'd, freed by corRestClientSend).
@@ -882,9 +816,11 @@ static int sendFollow(CorRestClientRequest* req, CorRestClientResponse* resp, ch
 
     if (s != 0)
     {
+      bool answered = (conn->bufLen > 0);
+
       connDestroy(conn);
 
-      if (fromPool && (s == CORR_ERR_SEND || s == CORR_ERR_RECV || s == CORR_ERR_CLOSED))
+      if (fromPool && (answered == false) && (s == CORR_ERR_SEND || s == CORR_ERR_RECV || s == CORR_ERR_CLOSED))
       {
         char why[256] = "";
 
@@ -895,7 +831,6 @@ static int sendFollow(CorRestClientRequest* req, CorRestClientResponse* resp, ch
           return CORR_ERR_CONNECT;
         }
 
-        corRestClientResponseCleanup(resp);
         responseInit(resp);
         s = corRestClientSendOnce(req, resp, conn);
         if (s != 0)
@@ -934,7 +869,10 @@ static int sendFollow(CorRestClientRequest* req, CorRestClientResponse* resp, ch
       else
         connDestroy(conn);
 
-      if (resp->statusCode == 301 || resp->statusCode == 302)
+      //
+      // RFC 9110 § 15.4.2, 15.4.3: a POST becomes a GET - no other method changes
+      //
+      if (((resp->statusCode == 301) || (resp->statusCode == 302)) && (req->verb == CorVerbPost))
       {
         req->verb    = CorVerbGet;
         req->body    = NULL;
@@ -942,7 +880,7 @@ static int sendFollow(CorRestClientRequest* req, CorRestClientResponse* resp, ch
         req->bodyJson = NULL;
       }
 
-      char* url = strdup(location);
+      char* url = redirectUrl(req, location);
       if (url == NULL)
       {
         setError(resp, CORR_ERR_ALLOC, "Failed to allocate the redirect URL");
@@ -987,23 +925,31 @@ static int sendFollow(CorRestClientRequest* req, CorRestClientResponse* resp, ch
 //
 // corRestClientSend - Send request, receive response (with redirects and pooling)
 //
-// After a redirect, req->url is the request's own URL again - the last Location was a copy that is
-// freed here.
+// The request is as the caller made it when this returns: a redirect changes its URL (the last Location was a copy
+// that is freed here), and may change its method and take its body.
 //
 int corRestClientSend(CorRestClientRequest* req, CorRestClientResponse* resp)
 {
-  char* url         = req->url;
-  char* redirectUrl = NULL;
+  char*       url      = req->url;
+  CorRestVerb verb     = req->verb;
+  char*       body     = req->body;
+  int         bodyLen  = req->bodyLen;
+  CorNode*    bodyJson = req->bodyJson;
+  char*       location = NULL;
 
   responseInit(resp);
 
-  int s = sendFollow(req, resp, &redirectUrl);
+  int s = sendFollow(req, resp, &location);
 
-  if (redirectUrl != NULL)
+  if (location != NULL)
   {
-    req->url = url;
+    req->url      = url;
+    req->verb     = verb;
+    req->body     = body;
+    req->bodyLen  = bodyLen;
+    req->bodyJson = bodyJson;
     corRestClientUrlParse(req);
-    free(redirectUrl);
+    free(location);
   }
 
   return s;
