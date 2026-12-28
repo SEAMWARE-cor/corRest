@@ -75,7 +75,7 @@ void corRestStateInit(void* connection, const char* url, const char* method)
   corRest.in.urlPath = strdup(url);
 
   // Separate query string from URL path
-  char* qMark = strchr(corRest.in.urlPath, '?');
+  char* qMark = (corRest.in.urlPath != NULL)? strchr(corRest.in.urlPath, '?') : NULL;
   if (qMark != NULL)
   {
     *qMark = 0;
