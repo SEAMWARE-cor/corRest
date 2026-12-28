@@ -21,7 +21,7 @@
 
 #include "corRest/CorRestVerb.h"
 #include "corRest/CorRestKeyValue.h"
-#include "corRest/CorRestIn.h"              // COR_REST_INITIAL_KV_SLOTS, COR_REST_KV_GROW_SIZE
+#include "corRest/CorRestIn.h"              // COR_REST_INITIAL_KV_SLOTS
 
 
 

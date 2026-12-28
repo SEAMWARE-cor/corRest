@@ -23,7 +23,6 @@
 //
 #define COR_REST_MAX_WILDCARDS       3
 #define COR_REST_INITIAL_KV_SLOTS   10
-#define COR_REST_KV_GROW_SIZE        5
 
 
 
