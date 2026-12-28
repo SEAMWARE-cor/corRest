@@ -796,14 +796,24 @@ void corRestProcessRequest(void)
 
   if (corRest.out.problemType != NULL && corRest.out.responseTree == NULL)
   {
-    corRest.out.responseTree = corTreeObject(corRest.kallocP, NULL);
-    corTreeChildAdd(corRest.out.responseTree, corTreeString (corRest.kallocP, "type", corRest.out.problemType));
-    corTreeChildAdd(corRest.out.responseTree, corTreeString (corRest.kallocP, "title", corRest.out.problemTitle));
-    corTreeChildAdd(corRest.out.responseTree, corTreeInteger(corRest.kallocP, "status", corRest.out.httpStatusCode));
-    corTreeChildAdd(corRest.out.responseTree, corTreeString (corRest.kallocP, "detail", corRest.out.problemDetail));
+    CorNode* problemP = corTreeObject(corRest.kallocP, NULL);
+    CorNode* memberV[4];
+
+    memberV[0] = corTreeString (corRest.kallocP, "type",   corRest.out.problemType);
+    memberV[1] = corTreeString (corRest.kallocP, "title",  corRest.out.problemTitle);
+    memberV[2] = corTreeInteger(corRest.kallocP, "status", corRest.out.httpStatusCode);
+    memberV[3] = corTreeString (corRest.kallocP, "detail", corRest.out.problemDetail);
+
+    for (int i = 0; (i < 4) && (problemP != NULL); i++)   // out of memory: the members there are, or no body at all
+    {
+      if (memberV[i] != NULL)
+        corTreeChildAdd(problemP, memberV[i]);
+    }
+
+    corRest.out.responseTree = problemP;
 
     // RFC 9457 §3.2 extension members (e.g. registrationId of a failed forward).
-    if (corRest.out.problemExtras != NULL)
+    if ((problemP != NULL) && (corRest.out.problemExtras != NULL))
     {
       CorNode* m = corRest.out.problemExtras->value.head;
       while (m != NULL)
