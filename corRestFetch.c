@@ -6,6 +6,7 @@
 // Copyright 2026 Seamware
 // SPDX-License-Identifier: Apache-2.0
 //
+#include <limits.h>                                  // LONG_MAX
 #include <stdio.h>                                   // FILE, fopen, fread, snprintf
 #include <string.h>                                  // strncmp, memcpy
 
@@ -33,12 +34,12 @@ static char* fileRead(const char* path, CorAlloc* kaP, char* errorBuf, int error
   }
 
   fseek(fP, 0, SEEK_END);
-  long size = ftell(fP);
+  long size = ftell(fP);                             // LONG_MAX, or 0, for a directory
   fseek(fP, 0, SEEK_SET);
 
-  char* text = (size >= 0) ? (char*) corAlloc(kaP, size + 1) : NULL;
+  char* text = ((size >= 0) && (size < LONG_MAX)) ? (char*) corAlloc(kaP, size + 1) : NULL;
 
-  if ((text == NULL) || (fread(text, 1, size, fP) != (size_t) size))
+  if ((text == NULL) || (fread(text, 1, size, fP) != (size_t) size) || ((fgetc(fP) == EOF) && (ferror(fP) != 0)))
   {
     fclose(fP);
     snprintf(errorBuf, errorBufSize, "cannot read '%s'", path);
@@ -93,6 +94,8 @@ char* corRestFetch(const char* where, CorAlloc* kaP, char* errorBuf, int errorBu
       memcpy(text, resp.body, resp.bodyLen);
       text[resp.bodyLen] = 0;
     }
+    else
+      snprintf(errorBuf, errorBufSize, "GET %s: no memory for its %d bytes", shown, resp.bodyLen);
   }
 
   corRestClientResponseCleanup(&resp);

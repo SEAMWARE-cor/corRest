@@ -47,8 +47,10 @@ static void lookupRelease(Lookup* lP)
   if (lP->resP != NULL)
     freeaddrinfo(lP->resP);
   corEventfdClose(lP->efd);
-  free(lP->host);
-  free(lP->port);
+  if (lP->host != NULL)
+    free(lP->host);
+  if (lP->port != NULL)
+    free(lP->port);
   free(lP);
 }
 
@@ -102,6 +104,13 @@ int corRestResolve(const char* host, const char* port, const struct addrinfo* hi
   lP->port  = (port != NULL) ? strdup(port) : NULL;
   lP->hints = *hintsP;
   lP->refs  = 2;                                    // this coroutine's and the thread's
+
+  if ((lP->host == NULL) || ((port != NULL) && (lP->port == NULL)))
+  {
+    lP->refs = 1;
+    lookupRelease(lP);
+    return getaddrinfo(host, port, hintsP, resPP);
+  }
 
   pthread_t      tid;
   pthread_attr_t attr;
