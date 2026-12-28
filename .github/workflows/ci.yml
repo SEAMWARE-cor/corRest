@@ -1,0 +1,99 @@
+#
+# CI - corRest built and its unit tests run: x86-64 and ARM (gcc), debug and release, under the sanitizers and valgrind,
+# with each HTTP server and without each part that can be left out, and the coverage in the run's summary; and on macOS
+# (clang) with the built-in server - libmicrohttpd has no epoll there. What it links (corBase, corAlloc, corLog, corTree,
+# corJson, corHttp) is main's.
+#
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: corRest
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, ubuntu-24.04-arm ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      COR_HTTP_SERVER: both
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: corRest                 # -I.. and "corRest/<header>": the directory's name is part of the build
+
+      # before the libraries: with valgrind's header there, corBase's coroutines tell it of their stacks
+      - name: Packages
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind libssl-dev libmicrohttpd-dev
+
+      - name: The libraries it links
+        run: |
+          for lib in corBase corAlloc corLog corTree corJson corHttp; do git clone -q --depth 1 https://github.com/SEAMWARE-cor/$lib ../$lib; done
+          for lib in corBase corAlloc corLog corTree corJson corHttp; do make -j4 -C ../$lib all; done
+
+      - name: Build - debug, release
+        run: make -j4 all && make -j4 BUILD=release all
+
+      - name: Unit tests - debug
+        run: make -j4 test
+
+      - name: Unit tests - release
+        run: make -j4 BUILD=release test
+
+      - name: Unit tests - address and undefined-behaviour sanitizers
+        run: make -j4 test-san
+
+      - name: Unit tests - valgrind
+        run: make -j4 test-valgrind
+
+      - name: The lifetime of a client response
+        run: make -j4 clientLifetimeTest
+
+      - name: Coverage
+        run: |
+          make -s -j4 coverage > coverage.txt
+          { echo '```'; grep '%' coverage.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          tail -1 coverage.txt
+
+      - name: Unit tests - one server only
+        run: |
+          make -j4 BUILD=mhd     COR_HTTP_SERVER=mhd     test
+          make -j4 BUILD=builtin COR_HTTP_SERVER=builtin test
+
+      - name: Unit tests - without cor://, the proxy, streams, JWT
+        run: |
+          for what in COR_PROTOCOL CLIENT_PROXY STREAM JWT; do make -j4 BUILD=no$what COR_WITH_$what=0 test; done
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    env:
+      COR_HTTP_SERVER: builtin
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: corRest
+
+      - name: The libraries it links
+        run: |
+          brew install -q openssl@3
+          for lib in corBase corAlloc corLog corTree corJson corHttp; do git clone -q --depth 1 https://github.com/SEAMWARE-cor/$lib ../$lib; done
+          for lib in corBase corAlloc corLog corTree corJson corHttp; do make -j3 -C ../$lib EXTRA_CFLAGS=-Wno-nonportable-include-path lib$lib.a; done
+
+      - name: Unit tests
+        run: |
+          SSL=$(brew --prefix openssl@3)
+          make -j3 EXTRA_CFLAGS="-Wno-nonportable-include-path -I$SSL/include" TEST_LDFLAGS=-L$SSL/lib test
