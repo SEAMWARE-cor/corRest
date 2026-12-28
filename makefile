@@ -167,6 +167,7 @@ LIB_SOURCES   = corRestInit.c           \
                 corRestResolve.c        \
                 corRestClientPool.c     \
                 corRestClientParse.c    \
+                corRestClientRequest.c  \
                 corRestClientTls.c      \
                 corRestClientMulti.c    \
                 corRestClientAsync.c    \

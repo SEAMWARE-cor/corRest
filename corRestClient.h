@@ -56,6 +56,8 @@ typedef struct CorRestClientConn
   unsigned short              port;
   bool                        tls;
   bool                        keepAlive;
+  bool                        head;        // the request was a HEAD: its response has no body, whatever its header says
+  int                         connectTimeoutMs;   // for the TLS handshake; 0: 10 seconds
   uint64_t                    lastUsed;
   char*                       buf;
   int                         bufSize;
@@ -305,7 +307,9 @@ extern int                corRestClientUrlParse(CorRestClientRequest* req);
 extern int   corRestClientTlsInit(void);
 extern void  corRestClientTlsInsecureSet(bool onoff);
 extern bool  corRestClientTlsPinSet(const char* sha256hex);    // one certificate trusted, by its SHA-256 - corRestClientTls.c
-extern int   corRestClientTlsConnect(CorRestClientConn* conn);
+extern int   corRestClientTlsStart(CorRestClientConn* conn);       // the handshake step by step: 0 started, -1 failed
+extern int   corRestClientTlsHandshake(CorRestClientConn* conn);   // 0 done; POLLIN, POLLOUT: call again when the socket is; -1 failed
+extern int   corRestClientTlsConnect(CorRestClientConn* conn);     // both, waiting
 extern int   corRestClientTlsPending(CorRestClientConn* conn);
 extern int   corRestClientTlsRead(CorRestClientConn* conn, char* buf, int len);
 extern int   corRestClientTlsWrite(CorRestClientConn* conn, const char* buf, int len);
