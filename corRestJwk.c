@@ -9,11 +9,12 @@
 #include <pthread.h>                                 // pthread_rwlock_*
 #include <stdio.h>                                   // snprintf
 #include <stdlib.h>                                  // calloc, free
-#include <string.h>                                  // strcmp, strlen, strncpy
+#include <string.h>                                  // memcpy, strcmp, strdup, strlen
 
 #include <openssl/bn.h>                              // BN_bin2bn
 #include <openssl/core_names.h>                      // OSSL_PKEY_PARAM_*
 #include <openssl/ecdsa.h>                           // ECDSA_SIG
+#include <openssl/err.h>                             // ERR_clear_error
 #include <openssl/evp.h>                             // EVP_PKEY, EVP_DigestVerify*
 #include <openssl/param_build.h>                     // OSSL_PARAM_BLD
 
@@ -40,7 +41,7 @@ typedef enum JwkKty { JwkKtyRsa, JwkKtyEc } JwkKty;
 
 typedef struct Jwk
 {
-  char       kid[128];                               // "" when the JWK has none
+  char*      kid;                                    // malloc'd; NULL when the JWK has none
   JwkKty    kty;
   EVP_PKEY*  pkeyP;
 } Jwk;
@@ -221,7 +222,11 @@ static void setFree(JwkSet* sP)
     return;
 
   for (int i = 0; i < sP->n; i++)
+  {
     EVP_PKEY_free(sP->keyV[i].pkeyP);
+    if (sP->keyV[i].kid != NULL)
+      free(sP->keyV[i].kid);
+  }
 
   free(sP);
 }
@@ -309,13 +314,20 @@ bool corRestJwkLoad(char* jwksText, void (*changed)(void), char* errorBuf, int e
     if (kP->pkeyP == NULL)                           // a kind it does not know, or not a valid one: skipped
       continue;
 
-    if (kid != NULL)
-      strncpy(kP->kid, kid, sizeof(kP->kid) - 1);
-
     newP->n += 1;
+
+    if ((kid != NULL) && ((kP->kid = strdup(kid)) == NULL))
+    {
+      snprintf(errorBuf, errorBufSize, "out of memory");
+      setFree(newP);
+      corAllocBufferReset(&ka, false);
+      free(textCopy);
+      return false;
+    }
   }
 
   corAllocBufferReset(&ka, false);
+  ERR_clear_error();                                 // of the keys that were skipped
 
   pthread_rwlock_wrlock(&setLock);
   JwkSet* oldP = setP;
@@ -404,7 +416,7 @@ CorRestJwkCheck corRestJwkVerify(const char* kid, const char* alg, const char* i
   {
     Jwk* kP = &setP->keyV[i];
 
-    if ((kid != NULL) && (strcmp(kP->kid, kid) != 0))
+    if ((kid != NULL) && (strcmp((kP->kid != NULL) ? kP->kid : "", kid) != 0))
       continue;
 
     if (kP->kty != kty)
@@ -430,6 +442,14 @@ CorRestJwkCheck corRestJwkVerify(const char* kid, const char* alg, const char* i
   }
 
   pthread_rwlock_unlock(&setLock);
+
+  //
+  // OpenSSL keeps the errors of a failed check in the thread's queue, where the next TLS read or write of the
+  // thread would take them for its own
+  //
+  if (answer != CorRestJwkOk)
+    ERR_clear_error();
+
   return answer;
 }
 
