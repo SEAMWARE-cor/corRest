@@ -23,6 +23,9 @@
 //
 bool corRestOutHeaderAdd(const char* key, const char* value)
 {
+  if ((key == NULL) || (value == NULL))           // a value the caller had no memory for
+    return false;
+
   // Grow the array if the inline (or last-grown) capacity is exhausted.
   // Mirrors the in-side resize in corRestInit.c — same allocator, same
   // growth step.

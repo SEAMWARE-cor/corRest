@@ -23,7 +23,7 @@
 // corRestOutHeaderAdd - append response header
 //
 // Returns true on success, false if the array could not be grown
-// (out of memory). Failure is rare; callers may ignore it.
+// (out of memory), or key or value is NULL: nothing is added. Failure is rare; callers may ignore it.
 //
 extern bool corRestOutHeaderAdd(const char* key, const char* value);
 
