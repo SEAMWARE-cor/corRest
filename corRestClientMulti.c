@@ -20,6 +20,7 @@
 #include <sys/socket.h>                          // socket, connect, recv, send, MSG_NOSIGNAL
 #include <netinet/in.h>                          // sockaddr_in
 #include <netinet/tcp.h>                         // TCP_NODELAY
+#include <limits.h>                              // INT_MAX
 #include <netdb.h>                               // getaddrinfo, freeaddrinfo
 #include <time.h>                                // clock_gettime
 
@@ -39,6 +40,10 @@
 extern int corRestClientResponseComplete(CorRestClientConn* conn);
 extern int corRestClientParseResponse(CorRestClientConn* conn, CorRestClientResponse* resp, CorAlloc* allocP);
 
+// From corRestClientRequest.c and corRestClientPool.c
+extern int  corRestClientRequestRender(CorRestClientRequest* req, const char* body, int bodyLen, char** bufP, char* why, int whyLen);
+extern void corRestClientConnFree(CorRestClientConn* conn);
+
 
 
 // -----------------------------------------------------------------------------
@@ -49,6 +54,7 @@ typedef enum CorrMultiState
 {
   CorrStateInit = 0,
   CorrStateConnecting,
+  CorrStateTls,
   CorrStateWriting,
   CorrStateReading,
   CorrStateDone,
@@ -93,14 +99,6 @@ struct CorRestClientMulti
   int             done;
   int64_t         maxResponseBytes;  // the cap of each response's body (0 = none) - corRestClientMultiMaxResponse
 };
-
-
-
-// -----------------------------------------------------------------------------
-//
-// aiDone - release the address list a connection may still be walking (below)
-//
-static void aiDone(CorRestClientConn* conn);
 
 
 
@@ -230,99 +228,16 @@ int corRestClientMultiAdd(CorRestClientMulti* multi, CorRestVerb verb, const cha
 
 // -----------------------------------------------------------------------------
 //
-// buildSendBuf - Build complete request into a malloc'd buffer
+// entryDone - the request is finished: with its response, or with an error and what it was
 //
-static int buildSendBuf(CorrMultiEntry* entry)
+static void entryDone(CorRestClientMulti* multi, CorrMultiEntry* entry, int error, const char* detail)
 {
-  CorRestClientRequest* req = &entry->req;
-  const char* verbStr  = corRestVerbToString(req->verb);
-  int bodyLen          = req->bodyLen;
+  entry->state      = CorrStateDone;
+  entry->resp.error = error;
+  multi->done++;
 
-  //
-  // The request line holds the path (with its query), the Host header the host: both counted, or a
-  // path of a few hundred characters does not fit
-  //
-  int estimate = 1600 + (int) strlen(req->path) + 2 * (int) strlen(req->host) + (int) strlen(corRestClientUserAgent);   // a proxy's absolute URI and Proxy-Authorization too
-  for (int i = 0; i < req->headerCount; i++)
-    estimate += (int)strlen(req->headerV[i].key) + (int)strlen(req->headerV[i].value) + 4;
-  estimate += bodyLen;
-
-  char* buf = (char*)malloc(estimate);
-  if (buf == NULL)
-    return -1;
-
-  char* p   = buf;
-  char* end = buf + estimate;
-  int   n;
-
-#if COR_WITH_CLIENT_PROXY
-  //
-  // Through an http proxy: the absolute URI (RFC 9112 § 3.2.2) - an https request goes through a tunnel, as is
-  //
-  CorRestClientProxyRoute route;
-  bool                    viaProxy = (strcmp(req->scheme, "http") == 0) && corRestClientProxyFor(false, req->host, &route);
-
-  if (viaProxy)
-  {
-    bool v6 = (strchr(req->host, ':') != NULL);
-    n = snprintf(p, end - p, "%s http://%s%s%s:%d%s HTTP/1.1\r\n", verbStr, v6 ? "[" : "", req->host, v6 ? "]" : "", req->port, req->path);
-  }
-  else
-#endif
-  n = snprintf(p, end - p, "%s %s HTTP/1.1\r\n", verbStr, req->path);
-  if (n < 0 || n >= end - p) { free(buf); return -1; }
-  p += n;
-
-#if COR_WITH_CLIENT_PROXY
-  if (viaProxy && (route.auth[0] != 0))
-  {
-    n = snprintf(p, end - p, "Proxy-Authorization: %s\r\n", route.auth);
-    if (n < 0 || n >= end - p) { free(buf); return -1; }
-    p += n;
-  }
-#endif
-
-  if (req->port == 80 || req->port == 443)
-    n = snprintf(p, end - p, "Host: %s\r\n", req->host);
-  else
-    n = snprintf(p, end - p, "Host: %s:%d\r\n", req->host, req->port);
-  if (n < 0 || n >= end - p) { free(buf); return -1; }
-  p += n;
-
-  n = snprintf(p, end - p, "User-Agent: %s\r\n", corRestClientUserAgent);
-  if (n < 0 || n >= end - p) { free(buf); return -1; }
-  p += n;
-
-  for (int i = 0; i < req->headerCount; i++)
-  {
-    n = snprintf(p, end - p, "%s: %s\r\n", req->headerV[i].key, req->headerV[i].value);
-    if (n < 0 || n >= end - p) { free(buf); return -1; }
-    p += n;
-  }
-
-  if (bodyLen > 0)
-  {
-    n = snprintf(p, end - p, "Content-Length: %d\r\n", bodyLen);
-    if (n < 0 || n >= end - p) { free(buf); return -1; }
-    p += n;
-  }
-
-  if (end - p < 2) { free(buf); return -1; }
-  *p++ = '\r';
-  *p++ = '\n';
-
-  if (bodyLen > 0 && req->body != NULL)
-  {
-    if (end - p < bodyLen) { free(buf); return -1; }
-    memcpy(p, req->body, bodyLen);
-    p += bodyLen;
-  }
-
-  entry->sendBuf = buf;
-  entry->sendLen = (int)(p - buf);
-  entry->sendPos = 0;
-
-  return 0;
+  if (detail != entry->resp.errorDetail)
+    snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail), "%s", detail);
 }
 
 
@@ -340,35 +255,10 @@ static int startConnect(CorrMultiEntry* entry)
 
   if (conn != NULL)
   {
-    struct pollfd pfd;
-    pfd.fd     = conn->fd;
-    pfd.events = POLLIN;
-
-    if (poll(&pfd, 1, 0) > 0)
-    {
-      char c;
-      int  n = (int)recv(conn->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
-
-      if (n <= 0)
-      {
-        if (conn->ssl != NULL)
-          corRestClientTlsClose(conn);
-        close(conn->fd);
-        free(conn->buf);
-        aiDone(conn);
-        free(conn);
-        conn = NULL;
-      }
-    }
-
-    if (conn != NULL)
-    {
-      entry->conn     = conn;
-      entry->state    = CorrStateWriting;
-      entry->fromPool = true;
-      setNonBlocking(conn->fd);
-      return 0;
-    }
+    entry->conn     = conn;
+    entry->state    = CorrStateWriting;
+    entry->fromPool = true;
+    return 0;
   }
 
   struct addrinfo  hints;
@@ -416,7 +306,6 @@ static int startConnect(CorrMultiEntry* entry)
   // which is precisely the ::1-refused case it exists for.
   //
   int              fd = -1;
-  int              r  = -1;    // 0 = connected outright, EINPROGRESS = still connecting
   struct addrinfo* rp;
 
   for (rp = res; rp != NULL; rp = rp->ai_next)
@@ -430,8 +319,7 @@ static int startConnect(CorrMultiEntry* entry)
     int opt = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
 
-    r = connect(fd, rp->ai_addr, rp->ai_addrlen);
-    if (r == 0 || errno == EINPROGRESS)
+    if ((connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) || (errno == EINPROGRESS))
       break;
 
     close(fd);
@@ -452,61 +340,29 @@ static int startConnect(CorrMultiEntry* entry)
     return -1;
   }
 
-  conn->fd     = fd;
-  conn->aiList = res;                       // owned by the conn from here
-  conn->aiNext = (rp != NULL) ? rp->ai_next : NULL;
-  conn->port   = req->port;
-  conn->tls  = isTls;
+  conn->fd        = fd;
+  conn->aiList    = res;                       // owned by the conn from here
+  conn->aiNext    = rp->ai_next;
+  conn->port      = req->port;
+  conn->tls       = isTls;
+  conn->keepAlive = true;
+  conn->bufSize   = 8192;
+  conn->buf       = (char*)malloc(conn->bufSize);
   snprintf(conn->host, sizeof(conn->host), "%s", req->host);
 
-  conn->bufSize = 8192;
-  conn->buf     = (char*)malloc(conn->bufSize);
   if (conn->buf == NULL)
   {
-    close(fd);
-    aiDone(conn);
-    free(conn);
+    corRestClientConnFree(conn);
     return -1;
   }
 
-  conn->keepAlive = true;
-  entry->conn     = conn;
-
-  if (r == 0)
-  {
-    //
-    // Connected on the first address, without waiting - the usual outcome over
-    // loopback. The remaining addresses are moot, exactly as they are when a
-    // deferred connect completes, so release the list here too.
-    //
-    // Skipping this did not lose much per connection, but a keep-alive
-    // connection is never freed while the broker runs: the list it was still
-    // holding survived to process exit, once per pooled connection.
-    //
-    aiDone(conn);
-    entry->state = CorrStateWriting;
-    entry->resp.errorDetail[0] = 0;
-  }
-  else
-    entry->state = CorrStateConnecting;
+  //
+  // Connected at once or not, the socket is writable when it is: what comes after the connect is in one place
+  //
+  entry->conn  = conn;
+  entry->state = CorrStateConnecting;
 
   return 0;
-}
-
-
-
-// -----------------------------------------------------------------------------
-//
-// aiDone - release the address list a connection was still walking
-//
-static void aiDone(CorRestClientConn* conn)
-{
-  if (conn->aiList != NULL)
-  {
-    freeaddrinfo(conn->aiList);
-    conn->aiList = NULL;
-    conn->aiNext = NULL;
-  }
 }
 
 
@@ -534,8 +390,7 @@ static int connectNextAddress(CorRestClientConn* conn)
     int opt = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
 
-    int r = connect(fd, rp->ai_addr, rp->ai_addrlen);
-    if (r == 0 || errno == EINPROGRESS)
+    if ((connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) || (errno == EINPROGRESS))
     {
       close(conn->fd);
       conn->fd = fd;
@@ -549,11 +404,57 @@ static int connectNextAddress(CorRestClientConn* conn)
 }
 
 
+
 // -----------------------------------------------------------------------------
 //
-// finishConnect - Check connect result and do TLS if needed
+// aiDone - release the address list a connection was still walking
 //
-static int finishConnect(CorrMultiEntry* entry)
+static void aiDone(CorRestClientConn* conn)
+{
+  if (conn->aiList != NULL)
+  {
+    freeaddrinfo(conn->aiList);
+    conn->aiList = NULL;
+    conn->aiNext = NULL;
+  }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// tlsStep - the TLS handshake, as far as it goes without a wait; -1: failed
+//
+static int tlsStep(CorrMultiEntry* entry, int epollFd, uint32_t idx)
+{
+  CorRestClientConn* conn = entry->conn;
+  int                want = corRestClientTlsHandshake(conn);
+
+  if (want < 0)
+  {
+    snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail), "TLS with %.200s failed", conn->host);
+    corRestClientTlsClose(conn);
+    return -1;
+  }
+
+  struct epoll_event ev;
+
+  ev.data.u32 = idx;
+  ev.events   = (want == POLLIN)? EPOLLIN : EPOLLOUT;
+  epoll_ctl(epollFd, EPOLL_CTL_MOD, conn->fd, &ev);
+
+  if (want == 0)
+    entry->state = CorrStateWriting;
+  return 0;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// finishConnect - the socket is writable: connected, or not (-1). For https, the proxy's tunnel and the handshake begin.
+//
+static int finishConnect(CorrMultiEntry* entry, int epollFd, uint32_t idx, int msLeft)
 {
   CorRestClientConn* conn = entry->conn;
 
@@ -563,38 +464,64 @@ static int finishConnect(CorrMultiEntry* entry)
   if (err != 0)
     return -1;
 
-  if (conn->tls)
+  if (conn->tls == false)
   {
-    int flags = fcntl(conn->fd, F_GETFL, 0);
-    fcntl(conn->fd, F_SETFL, flags & ~O_NONBLOCK);
-
-#if COR_WITH_CLIENT_PROXY
-    //
-    // Through a proxy: the tunnel to the host first - its TLS goes through it, as the handshake below, blocking
-    //
-    CorRestClientProxyRoute route;
-    char                    why[256];
-
-    if (corRestClientProxyFor(true, conn->host, &route) &&
-        (corRestClientProxyTunnel(conn->fd, conn->host, conn->port, &route, entry->req.connectTimeoutMs, why, sizeof(why)) != 0))
-    {
-      snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail), "%s", why);
-      return -1;
-    }
-#endif
-
-    if (corRestClientTlsConnect(conn) != 0)
-    {
-      snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail), "TLS with %.200s failed", conn->host);
-      return -1;
-    }
-
-    fcntl(conn->fd, F_SETFL, flags);
+    entry->state = CorrStateWriting;
+    return 0;
   }
 
-  entry->state = CorrStateWriting;
-  entry->resp.errorDetail[0] = 0;               // connected: no proxy failure to tell
-  return 0;
+#if COR_WITH_CLIENT_PROXY
+  //
+  // Through a proxy: the tunnel to the host first - its TLS goes through it. The other requests wait meanwhile.
+  //
+  CorRestClientProxyRoute route;
+  char                    why[256];
+  int                     tunnelMs = (entry->req.connectTimeoutMs < msLeft)? entry->req.connectTimeoutMs : msLeft;
+
+  if (corRestClientProxyFor(true, conn->host, &route) &&
+      (corRestClientProxyTunnel(conn->fd, conn->host, conn->port, &route, tunnelMs, why, sizeof(why)) != 0))
+  {
+    snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail), "%s", why);
+    return -1;
+  }
+#endif
+
+  if (corRestClientTlsStart(conn) != 0)
+  {
+    snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail), "TLS with %.200s failed", conn->host);
+    return -1;
+  }
+
+  entry->state = CorrStateTls;
+  return tlsStep(entry, epollFd, idx);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// connectAgain - a connection of the pool that turned out to be closed: the request once more, on a new one
+//
+static void connectAgain(CorRestClientMulti* multi, CorrMultiEntry* entry, int epollFd, uint32_t idx)
+{
+  epoll_ctl(epollFd, EPOLL_CTL_DEL, entry->conn->fd, NULL);
+  corRestClientConnFree(entry->conn);
+
+  entry->conn     = NULL;
+  entry->fromPool = false;
+  entry->retried  = true;
+  entry->sendPos  = 0;
+
+  if (startConnect(entry) != 0)
+  {
+    entryDone(multi, entry, CORR_ERR_CONNECT, (entry->resp.errorDetail[0] != 0)? entry->resp.errorDetail : "Connection failed");
+    return;
+  }
+
+  struct epoll_event ev;
+  ev.data.u32 = idx;
+  ev.events   = EPOLLOUT;
+  epoll_ctl(epollFd, EPOLL_CTL_ADD, entry->conn->fd, &ev);
 }
 
 
@@ -620,43 +547,29 @@ int corRestClientMultiPerform(CorRestClientMulti* multi, int timeoutMs)
 
     if (corRestClientUrlParse(&entry->req) != 0)
     {
-      entry->resp.error = CORR_ERR_URL;
-      snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail), "Malformed URL");
-      entry->state = CorrStateDone;
-      multi->done++;
+      entryDone(multi, entry, CORR_ERR_URL, "Malformed URL");
       continue;
     }
 
-    if (buildSendBuf(entry) != 0)
+    char why[256];
+
+    entry->sendPos = 0;
+    entry->sendLen = corRestClientRequestRender(&entry->req, entry->req.body, entry->req.bodyLen, &entry->sendBuf, why, sizeof(why));
+    if (entry->sendLen < 0)
     {
-      entry->resp.error = CORR_ERR_ALLOC;
-      snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail),
-               "Failed to build send buffer");
-      entry->state = CorrStateDone;
-      multi->done++;
+      entryDone(multi, entry, entry->sendLen, why);
       continue;
     }
 
     if (startConnect(entry) != 0)
     {
-      entry->resp.error = CORR_ERR_CONNECT;
-      if (entry->resp.errorDetail[0] == 0)   // a proxy's is said already
-        snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail), "Connection failed");
-      entry->state = CorrStateDone;
-      multi->done++;
+      entryDone(multi, entry, CORR_ERR_CONNECT, (entry->resp.errorDetail[0] != 0)? entry->resp.errorDetail : "Connection failed");   // a proxy's is said already
       continue;
     }
 
     struct epoll_event ev;
     ev.data.u32 = (uint32_t)i;
-
-    if (entry->state == CorrStateConnecting)
-      ev.events = EPOLLOUT;
-    else if (entry->state == CorrStateWriting)
-      ev.events = EPOLLOUT;
-    else
-      ev.events = EPOLLIN;
-
+    ev.events   = EPOLLOUT;
     epoll_ctl(epollFd, EPOLL_CTL_ADD, entry->conn->fd, &ev);
   }
 
@@ -672,12 +585,7 @@ int corRestClientMultiPerform(CorRestClientMulti* multi, int timeoutMs)
       {
         CorrMultiEntry* entry = &multi->entries[i];
         if (entry->state != CorrStateDone)
-        {
-          entry->resp.error = CORR_ERR_TIMEOUT;
-          snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail), "Request timeout");
-          entry->state = CorrStateDone;
-          multi->done++;
-        }
+          entryDone(multi, entry, CORR_ERR_TIMEOUT, "Request timeout");
       }
       break;
     }
@@ -702,17 +610,16 @@ int corRestClientMultiPerform(CorRestClientMulti* multi, int timeoutMs)
       //
       if (w < 0)
       {
+        char why[100];
+
+        snprintf(why, sizeof(why), "No wait for the response: %s", strerror(errno));
+
         for (int i = 0; i < multi->count; i++)
         {
           CorrMultiEntry* entry = &multi->entries[i];
 
           if (entry->state != CorrStateDone)
-          {
-            entry->resp.error = CORR_ERR_RECV;
-            snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail), "No wait for the response: %s", strerror(errno));
-            entry->state = CorrStateDone;
-            multi->done++;
-          }
+            entryDone(multi, entry, CORR_ERR_RECV, why);
         }
         break;
       }
@@ -735,8 +642,20 @@ int corRestClientMultiPerform(CorRestClientMulti* multi, int timeoutMs)
       switch (entry->state)
       {
         case CorrStateConnecting:
+        case CorrStateTls:
         {
-          if (finishConnect(entry) != 0)
+          int r;
+
+          if (entry->state == CorrStateConnecting)
+          {
+            int left = timeoutMs - (int) (nowMs() - startTime);
+
+            r = finishConnect(entry, epollFd, idx, (left > 0)? left : 0);
+          }
+          else
+            r = tlsStep(entry, epollFd, idx);
+
+          if (r != 0)
           {
             //
             // This candidate refused. A non-blocking connect answers EINPROGRESS
@@ -749,28 +668,24 @@ int corRestClientMultiPerform(CorRestClientMulti* multi, int timeoutMs)
 
             if (newFd >= 0)
             {
-              struct epoll_event nev;
-              nev.data.u32 = (uint32_t)idx;
-              nev.events   = EPOLLOUT;
-              epoll_ctl(epollFd, EPOLL_CTL_ADD, newFd, &nev);
-              break;                       // still CorrStateConnecting
+              struct epoll_event ev;
+              ev.data.u32 = (uint32_t)idx;
+              ev.events   = EPOLLOUT;
+              epoll_ctl(epollFd, EPOLL_CTL_ADD, newFd, &ev);
+              entry->state = CorrStateConnecting;
+              break;
             }
 
-            aiDone(conn);
-            entry->resp.error = CORR_ERR_CONNECT;
-            if (entry->resp.errorDetail[0] == 0)   // a proxy's refusal is said already
-              snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail), "Connection failed");
-            entry->state = CorrStateDone;
-            multi->done++;
+            // what a proxy or TLS refused is said already
+            entryDone(multi, entry, CORR_ERR_CONNECT, (entry->resp.errorDetail[0] != 0)? entry->resp.errorDetail : "Connection failed");
             break;
           }
 
-          aiDone(conn);                    // connected: the rest of the list is moot
-
-          struct epoll_event ev;
-          ev.data.u32 = (uint32_t)idx;
-          ev.events   = EPOLLOUT;
-          epoll_ctl(epollFd, EPOLL_CTL_MOD, conn->fd, &ev);
+          if (entry->state == CorrStateWriting)
+          {
+            aiDone(conn);                    // connected: the rest of the list is moot
+            entry->resp.errorDetail[0] = 0;  // and no failure to tell
+          }
           break;
         }
 
@@ -791,41 +706,14 @@ int corRestClientMultiPerform(CorRestClientMulti* multi, int timeoutMs)
 
             if (entry->fromPool && !entry->retried)
             {
-              epoll_ctl(epollFd, EPOLL_CTL_DEL, conn->fd, NULL);
-
-              if (conn->ssl != NULL)
-                corRestClientTlsClose(conn);
-              close(conn->fd);
-              free(conn->buf);
-              aiDone(conn);
-              free(conn);
-
-              entry->conn     = NULL;
-              entry->fromPool = false;
-              entry->retried  = true;
-              entry->sendPos  = 0;
-
-              if (startConnect(entry) != 0)
-              {
-                entry->resp.error = CORR_ERR_CONNECT;
-                snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail), "Connection failed");
-                entry->state = CorrStateDone;
-                multi->done++;
-                break;
-              }
-
-              struct epoll_event ev;
-              ev.data.u32 = (uint32_t)idx;
-              ev.events   = EPOLLOUT;
-              epoll_ctl(epollFd, EPOLL_CTL_ADD, entry->conn->fd, &ev);
+              connectAgain(multi, entry, epollFd, idx);
               break;
             }
 
-            entry->resp.error = CORR_ERR_SEND;
-            snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail),
-                     "send() failed (errno=%d %s)", errno, strerror(errno));
-            entry->state = CorrStateDone;
-            multi->done++;
+            char why[100];
+
+            snprintf(why, sizeof(why), "send() failed (errno=%d %s)", errno, strerror(errno));
+            entryDone(multi, entry, CORR_ERR_SEND, why);
             break;
           }
 
@@ -835,6 +723,7 @@ int corRestClientMultiPerform(CorRestClientMulti* multi, int timeoutMs)
           {
             entry->state = CorrStateReading;
             conn->bufLen = 0;
+            conn->head   = (entry->req.verb == CorVerbHead);
 
             struct epoll_event ev;
             ev.data.u32 = (uint32_t)idx;
@@ -854,15 +743,15 @@ int corRestClientMultiPerform(CorRestClientMulti* multi, int timeoutMs)
         readMore:
           if (conn->bufSize - conn->bufLen < 4096)
           {
-            int newSize = conn->bufSize * 2;
-            char* newBuf = (char*)realloc(conn->buf, newSize);
+            int   newSize = (conn->bufSize <= INT_MAX / 2)? conn->bufSize * 2 : 0;                  // not over 1 GiB
+            char* newBuf  = (newSize != 0)? (char*)realloc(conn->buf, newSize) : NULL;
+
             if (newBuf == NULL)
             {
-              entry->resp.error = CORR_ERR_ALLOC;
-              snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail),
-                       "Failed to grow recv buffer (size=%d)", newSize);
-              entry->state = CorrStateDone;
-              multi->done++;
+              char why[100];
+
+              snprintf(why, sizeof(why), "Failed to grow recv buffer (size=%d)", conn->bufSize);
+              entryDone(multi, entry, CORR_ERR_ALLOC, why);
               break;
             }
             conn->buf     = newBuf;
@@ -880,46 +769,11 @@ int corRestClientMultiPerform(CorRestClientMulti* multi, int timeoutMs)
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
               break;
 
-            if (conn->bufLen > 0)
-            {
-              int pr = corRestClientParseResponse(conn, &entry->resp, entry->allocP);
-              if (pr == 0)
-              {
-                entry->state = CorrStateDone;
-                multi->done++;
-                break;
-              }
-            }
+            int recvErrno = (n == 0)? 0 : errno;
 
             if (entry->fromPool && !entry->retried && conn->bufLen == 0)
             {
-              epoll_ctl(epollFd, EPOLL_CTL_DEL, conn->fd, NULL);
-
-              if (conn->ssl != NULL)
-                corRestClientTlsClose(conn);
-              close(conn->fd);
-              free(conn->buf);
-              aiDone(conn);
-              free(conn);
-
-              entry->conn     = NULL;
-              entry->fromPool = false;
-              entry->retried  = true;
-              entry->sendPos  = 0;
-
-              if (startConnect(entry) != 0)
-              {
-                entry->resp.error = CORR_ERR_CONNECT;
-                snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail), "Connection failed");
-                entry->state = CorrStateDone;
-                multi->done++;
-                break;
-              }
-
-              struct epoll_event ev;
-              ev.data.u32 = (uint32_t)idx;
-              ev.events   = EPOLLOUT;
-              epoll_ctl(epollFd, EPOLL_CTL_ADD, entry->conn->fd, &ev);
+              connectAgain(multi, entry, epollFd, idx);
               break;
             }
 
@@ -931,20 +785,14 @@ int corRestClientMultiPerform(CorRestClientMulti* multi, int timeoutMs)
             if (n == 0 && conn->bufLen > 0)
             {
               int pr = corRestClientParseResponse(conn, &entry->resp, entry->allocP);
-              if (pr == 0)
+              if (pr == 0 || pr == -2)
               {
-                entry->state = CorrStateDone;
-                multi->done++;
+                entryDone(multi, entry, (pr == 0)? 0 : CORR_ERR_ALLOC, (pr == 0)? "" : "Failed to allocate the response");
                 break;
               }
-              // pr != 0 → genuinely truncated/malformed; fall through to error - with no status: a parse that
-              // failed half-way may have set one, and a caller looking at it alone would take the truncated
-              // response for a success
-              entry->resp.statusCode  = 0;
-              entry->resp.headerCount = 0;
+              // anything else is truncated: an error
             }
 
-            entry->resp.error = (n == 0) ? CORR_ERR_CLOSED : CORR_ERR_RECV;
             // include the head of the buffer (CR/LF replaced with | and ~)
             // so the trace stays single-line yet shows HTTP framing.
             char buf[256];
@@ -965,9 +813,8 @@ int corRestClientMultiPerform(CorRestClientMulti* multi, int timeoutMs)
             snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail),
                      "%s (n=%d, errno=%d %.40s, bufLen=%d, head=%.120s)",
                      (n == 0) ? "Connection closed by peer" : "recv() failed",
-                     n, errno, strerror(errno), conn->bufLen, buf);
-            entry->state = CorrStateDone;
-            multi->done++;
+                     n, recvErrno, strerror(recvErrno), conn->bufLen, buf);
+            entryDone(multi, entry, (n == 0)? CORR_ERR_CLOSED : CORR_ERR_RECV, entry->resp.errorDetail);
             break;
           }
 
@@ -979,40 +826,22 @@ int corRestClientMultiPerform(CorRestClientMulti* multi, int timeoutMs)
           //
           if (responseTooLarge(multi, conn))
           {
-            entry->resp.error = CORR_ERR_TOO_LARGE;
-            snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail),
-                     "response body larger than %lld bytes - not read further", (long long) multi->maxResponseBytes);
-            entry->state = CorrStateDone;
-            multi->done++;
+            char why[100];
+
+            snprintf(why, sizeof(why), "response body larger than %lld bytes - not read further", (long long) multi->maxResponseBytes);
+            entryDone(multi, entry, CORR_ERR_TOO_LARGE, why);
             break;
           }
 
           int cr = corRestClientResponseComplete(conn);
           if (cr == 0)
           {
-            int pr = corRestClientParseResponse(conn, &entry->resp, entry->allocP);
-            if (pr == 0)
-            {
-              entry->state = CorrStateDone;
-              multi->done++;
-            }
-            else
-            {
-              entry->resp.error = (pr == -2) ? CORR_ERR_ALLOC : CORR_ERR_PARSE;
-              snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail),
-                       (pr == -2) ? "Failed to allocate the response" : "Failed to parse response");
-              entry->state = CorrStateDone;
-              multi->done++;
-            }
+            bool ok = (corRestClientParseResponse(conn, &entry->resp, entry->allocP) == 0);   // complete, and so well-formed: only memory can fail
+
+            entryDone(multi, entry, ok? 0 : CORR_ERR_ALLOC, ok? "" : "Failed to allocate the response");
           }
           else if (cr < 0)
-          {
-            entry->resp.error = CORR_ERR_PARSE;
-            snprintf(entry->resp.errorDetail, sizeof(entry->resp.errorDetail),
-                     "Malformed HTTP framing");
-            entry->state = CorrStateDone;
-            multi->done++;
-          }
+            entryDone(multi, entry, CORR_ERR_PARSE, "Malformed HTTP response");
           else if ((conn->ssl != NULL) && (corRestClientTlsPending(conn) > 0))
             goto readMore;
           break;
@@ -1034,30 +863,10 @@ int corRestClientMultiPerform(CorRestClientMulti* multi, int timeoutMs)
 
     if (entry->conn != NULL)
     {
-      //
-      // Whatever happens to the connection now, it has no further use for the
-      // address list: either it is going into the pool already connected, or it
-      // is being destroyed. A connection that never got to the "connected"
-      // branch - a timeout, most often - still held its list here, and this is
-      // the last place that could release it.
-      //
-      aiDone(entry->conn);
-
       if (entry->resp.error == 0 && entry->conn->keepAlive)
-      {
-        int flags = fcntl(entry->conn->fd, F_GETFL, 0);
-        fcntl(entry->conn->fd, F_SETFL, flags & ~O_NONBLOCK);
         corRestClientPoolPut(entry->conn);
-      }
       else
-      {
-        if (entry->conn->ssl != NULL)
-          corRestClientTlsClose(entry->conn);
-        if (entry->conn->fd >= 0)
-          close(entry->conn->fd);
-        free(entry->conn->buf);
-        free(entry->conn);
-      }
+        corRestClientConnFree(entry->conn);   // and the address list it may still have
       entry->conn = NULL;
     }
   }
@@ -1101,16 +910,6 @@ void corRestClientMultiDestroy(CorRestClientMulti* multi)
     corRestClientResponseCleanup(&entry->resp);  // the header vector and the response's copy, if malloc'd
 
     corRestClientRequestCleanup(&entry->req);   // the header vector, if malloc'd - not an allocator's
-
-    if (entry->conn != NULL)
-    {
-      if (entry->conn->ssl != NULL)
-        corRestClientTlsClose(entry->conn);
-      if (entry->conn->fd >= 0)
-        close(entry->conn->fd);
-      free(entry->conn->buf);
-      free(entry->conn);
-    }
   }
 
   free(multi->entries);

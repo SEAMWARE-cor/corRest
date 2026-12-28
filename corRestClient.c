@@ -515,6 +515,7 @@ static int connReadMore(CorRestClientConn* conn, int timeoutMs)
 // Forward declarations
 int corRestClientResponseComplete(CorRestClientConn* conn);
 int corRestClientParseResponse(CorRestClientConn* conn, CorRestClientResponse* resp, CorAlloc* allocP);
+void corRestClientConnFree(CorRestClientConn* conn);
 int corRestClientRequestRender(CorRestClientRequest* req, const char* body, int bodyLen, char** bufP, char* why, int whyLen);
 
 
@@ -647,27 +648,6 @@ static int corRestClientSendOnce(CorRestClientRequest* req, CorRestClientRespons
 
 // -----------------------------------------------------------------------------
 //
-// connDestroy - Close and free a connection
-//
-static void connDestroy(CorRestClientConn* conn)
-{
-  if (conn == NULL)
-    return;
-
-  if (conn->ssl != NULL)
-    corRestClientTlsClose(conn);
-
-  if (conn->fd >= 0)
-    close(conn->fd);
-
-  free(conn->buf);
-  free(conn);
-}
-
-
-
-// -----------------------------------------------------------------------------
-//
 // connCreate - Create a new connection to host:port
 //
 static CorRestClientConn* connCreate(const char* host, unsigned short port, bool tls, int timeoutMs, char* why, int whyLen)
@@ -717,14 +697,14 @@ static CorRestClientConn* connCreate(const char* host, unsigned short port, bool
 
   if (conn->buf == NULL)
   {
-    connDestroy(conn);
+    corRestClientConnFree(conn);
     return NULL;
   }
 
   if (tls && (corRestClientTlsConnect(conn) != 0))
   {
     snprintf(why, whyLen, "TLS with %.200s failed", host);
-    connDestroy(conn);
+    corRestClientConnFree(conn);
     return NULL;
   }
 
@@ -818,7 +798,7 @@ static int sendFollow(CorRestClientRequest* req, CorRestClientResponse* resp, ch
     {
       bool answered = (conn->bufLen > 0);
 
-      connDestroy(conn);
+      corRestClientConnFree(conn);
 
       if (fromPool && (answered == false) && (s == CORR_ERR_SEND || s == CORR_ERR_RECV || s == CORR_ERR_CLOSED))
       {
@@ -835,7 +815,7 @@ static int sendFollow(CorRestClientRequest* req, CorRestClientResponse* resp, ch
         s = corRestClientSendOnce(req, resp, conn);
         if (s != 0)
         {
-          connDestroy(conn);
+          corRestClientConnFree(conn);
           return s;
         }
       }
@@ -851,7 +831,7 @@ static int sendFollow(CorRestClientRequest* req, CorRestClientResponse* resp, ch
     {
       if (++redirects > req->maxRedirects)
       {
-        connDestroy(conn);
+        corRestClientConnFree(conn);
         setError(resp, CORR_ERR_TOO_MANY_REDIR, "Too many redirects");
         return CORR_ERR_TOO_MANY_REDIR;
       }
@@ -859,7 +839,7 @@ static int sendFollow(CorRestClientRequest* req, CorRestClientResponse* resp, ch
       const char* location = corRestClientResponseHeader(resp, "Location");
       if (location == NULL)
       {
-        connDestroy(conn);
+        corRestClientConnFree(conn);
         setError(resp, CORR_ERR_PARSE, "Redirect without Location header");
         return CORR_ERR_PARSE;
       }
@@ -867,7 +847,7 @@ static int sendFollow(CorRestClientRequest* req, CorRestClientResponse* resp, ch
       if (conn->keepAlive)
         corRestClientPoolPut(conn);
       else
-        connDestroy(conn);
+        corRestClientConnFree(conn);
 
       //
       // RFC 9110 § 15.4.2, 15.4.3: a POST becomes a GET - no other method changes
@@ -909,7 +889,7 @@ static int sendFollow(CorRestClientRequest* req, CorRestClientResponse* resp, ch
     if (conn->keepAlive)
       corRestClientPoolPut(conn);
     else
-      connDestroy(conn);
+      corRestClientConnFree(conn);
 
     break;
   }

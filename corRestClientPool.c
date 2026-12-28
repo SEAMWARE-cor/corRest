@@ -11,6 +11,7 @@
 
 #include <stdio.h>                               // snprintf
 #include <stdlib.h>                              // calloc, malloc, free
+#include <netdb.h>                               // freeaddrinfo
 #include <string.h>                              // memset, strcmp
 #include <stdbool.h>                             // bool, true, false
 #include <unistd.h>                              // close
@@ -28,6 +29,28 @@
 //
 static CorRestClientPool pool;
 static bool             poolInited = false;
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestClientConnFree - close a connection and free all of it (NULL: nothing)
+//
+void corRestClientConnFree(CorRestClientConn* conn)
+{
+  if (conn == NULL)
+    return;
+
+  if (conn->ssl != NULL)
+    corRestClientTlsClose(conn);
+  if (conn->fd >= 0)
+    close(conn->fd);
+  if (conn->aiList != NULL)
+    freeaddrinfo(conn->aiList);
+  if (conn->buf != NULL)
+    free(conn->buf);
+  free(conn);
+}
 
 
 
@@ -110,12 +133,7 @@ static void evictExpired(uint64_t now)
       pool.buckets[bucket].count--;
       pool.totalIdle--;
 
-      if (c->ssl != NULL)
-        corRestClientTlsClose(c);
-      if (c->fd >= 0)
-        close(c->fd);
-      free(c->buf);
-      free(c);
+      corRestClientConnFree(c);
     }
   }
 }
@@ -153,9 +171,6 @@ int corRestClientPoolInit(int maxIdlePerHost, int idleTimeoutSec)
 //
 static bool connIsAlive(int fd)
 {
-  if (fd < 0)
-    return false;
-
   char    peek;
   ssize_t n = recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
 
@@ -207,9 +222,7 @@ CorRestClientConn* corRestClientPoolGet(const char* host, unsigned short port, b
       // for a response that's never coming.
       if (!connIsAlive(c->fd))
       {
-        if (c->fd >= 0) close(c->fd);
-        if (c->buf) free(c->buf);
-        free(c);
+        corRestClientConnFree(c);
         return NULL;
       }
 
@@ -234,15 +247,7 @@ void corRestClientPoolPut(CorRestClientConn* conn)
 {
   if (!poolInited || conn == NULL || conn->fd < 0)
   {
-    if (conn != NULL)
-    {
-      if (conn->ssl != NULL)
-        corRestClientTlsClose(conn);
-      if (conn->fd >= 0)
-        close(conn->fd);
-      free(conn->buf);
-      free(conn);
-    }
+    corRestClientConnFree(conn);
     return;
   }
 
@@ -254,11 +259,7 @@ void corRestClientPoolPut(CorRestClientConn* conn)
   {
     pthread_mutex_unlock(&pool.mutex);
 
-    if (conn->ssl != NULL)
-      corRestClientTlsClose(conn);
-    close(conn->fd);
-    free(conn->buf);
-    free(conn);
+    corRestClientConnFree(conn);
     return;
   }
 
