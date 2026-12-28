@@ -20,6 +20,7 @@
 //
 #define COR_REST_BACKEND_SUFFIX Mhd
 
+#include <limits.h>                       // INT_MAX
 #include <stdlib.h>                       // atoi, malloc, free, realloc
 #include <string.h>                       // memcpy, memset, strdup, strstr
 #include <stdio.h>                        // fprintf
@@ -562,6 +563,16 @@ static enum MHD_Result mhdConnectionHandler
     {
       corRestProblem(413, COR_REST_ERROR_REQUEST_LENGTH, "Request Entity Too Large",
                     "request body exceeds broker limit of %llu bytes", corRestMaxRequestSize);
+      *uploadDataSize = 0;
+      return MHD_YES;
+    }
+
+    //
+    // A body's size is an int, whatever the cap - none included
+    //
+    if (*uploadDataSize > (size_t) (INT_MAX - 8192 - corRest.in.payloadSize))
+    {
+      corRestProblem(413, COR_REST_ERROR_REQUEST_LENGTH, "Request Entity Too Large", "request body exceeds 2 GiB");
       *uploadDataSize = 0;
       return MHD_YES;
     }
