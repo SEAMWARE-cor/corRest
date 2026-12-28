@@ -123,11 +123,11 @@ static void servicePrepare(CorRestService* serviceP, CorRestServiceSimplified* s
   serviceP->charsBeforeSecondWildcard     = 0;
   serviceP->charsBeforeSecondWildcardSum  = 0;
   serviceP->matchForSecondWildcardLen     = 0;
-  serviceP->matchForSecondWildcard[0]     = 0;
+  serviceP->matchForSecondWildcard        = "";
   serviceP->matchForThirdWildcardLen      = 0;
-  serviceP->matchForThirdWildcard[0]      = 0;
+  serviceP->matchForThirdWildcard         = "";
   serviceP->matchAfterLastWildcardLen     = 0;
-  serviceP->matchAfterLastWildcard[0]     = 0;
+  serviceP->matchAfterLastWildcard        = "";
 
   char*  wildCardStart    = NULL;  // start of literal between *#1 and *#2
   char*  wildCardEnd      = NULL;  // end of literal between *#1 and *#2
@@ -185,43 +185,23 @@ static void servicePrepare(CorRestService* serviceP, CorRestServiceSimplified* s
     if (wildCardEnd == NULL)
       wildCardEnd = &serviceP->url[ix];
 
+    serviceP->matchForSecondWildcard    = wildCardStart;
     serviceP->matchForSecondWildcardLen = wildCardEnd - wildCardStart;
 
-    if (serviceP->matchForSecondWildcardLen > 0 &&
-        serviceP->matchForSecondWildcardLen < (int) sizeof(serviceP->matchForSecondWildcard))
+    if (thirdWildEnd != NULL)
     {
-      strncpy(serviceP->matchForSecondWildcard, wildCardStart, serviceP->matchForSecondWildcardLen);
-      serviceP->matchForSecondWildcard[serviceP->matchForSecondWildcardLen] = 0;
-    }
-
-    if (serviceP->wildcards >= 3 && thirdWildStart != NULL)
-    {
-      if (thirdWildEnd == NULL)
-        thirdWildEnd = &serviceP->url[ix];
-
+      serviceP->matchForThirdWildcard    = thirdWildStart;
       serviceP->matchForThirdWildcardLen = thirdWildEnd - thirdWildStart;
-
-      if (serviceP->matchForThirdWildcardLen > 0 &&
-          serviceP->matchForThirdWildcardLen < (int) sizeof(serviceP->matchForThirdWildcard))
-      {
-        strncpy(serviceP->matchForThirdWildcard, thirdWildStart, serviceP->matchForThirdWildcardLen);
-        serviceP->matchForThirdWildcard[serviceP->matchForThirdWildcardLen] = 0;
-      }
     }
 
     // Literal suffix AFTER the last '*' (e.g. ".../attrs/*/value"). Only for
     // 2+ wildcards — for a single wildcard the after-* literal is already held
     // in matchForSecondWildcard (the "wildcard not at end" case). 0-length =>
     // the last wildcard runs to end-of-string (the common case), a no-op.
-    if (serviceP->wildcards >= 2 && afterLastWild != NULL)
+    if (serviceP->wildcards >= 2)
     {
-      int suffixLen = (int) (&serviceP->url[ix] - afterLastWild);
-      if (suffixLen > 0 && suffixLen < (int) sizeof(serviceP->matchAfterLastWildcard))
-      {
-        strncpy(serviceP->matchAfterLastWildcard, afterLastWild, suffixLen);
-        serviceP->matchAfterLastWildcard[suffixLen] = 0;
-        serviceP->matchAfterLastWildcardLen = suffixLen;
-      }
+      serviceP->matchAfterLastWildcard    = afterLastWild;
+      serviceP->matchAfterLastWildcardLen = &serviceP->url[ix] - afterLastWild;
     }
   }
 
