@@ -270,6 +270,105 @@ COR_TEST(bodyJson)
 
 
 
+//
+// A HEAD's response has the length of the GET's, and no body - RFC 9110 § 9.3.2
+//
+COR_TEST(head)
+{
+  static const PeerAnswer answers[] = { { OK("500\r\nETag: x\r\n\r\n") }, { OK("2\r\n\r\nab") }, { "HTTP/1.1 304 Not Modified\r\nContent-Length: 500\r\n\r\n" } };
+
+  corRestClientInit(4, 30, NULL);
+  port = peerStart(answers, 3);
+  long long start = peerNowMs();
+
+  COR_CHECK_INT(sendTo(CorVerbHead, "/"), 0);
+  COR_CHECK_INT(resp.statusCode, 200);
+  COR_CHECK_INT(resp.bodyLen, 0);
+  COR_CHECK_INT(sendTo(CorVerbGet, "/"), 0);                                      // the same connection: a body again
+  COR_CHECK_STR(resp.body, "ab");
+  COR_CHECK_INT(sendTo(CorVerbGet, "/"), 0);
+  COR_CHECK_INT(resp.statusCode, 304);
+  COR_CHECK(peerNowMs() - start < 1000);
+  COR_CHECK_INT(peerConnections(), 1);
+  end();
+}
+
+
+
+COR_TEST(responses)
+{
+  static const PeerAnswer answers[] =
+  {
+    { "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n", PeerNext,  "/interim"   },
+    { "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n",          PeerNext,  "/chunked",  0, 1 },
+    { "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nslow",                                               PeerNext,  "/slow",     0, 1 },
+    { "HTTP/1.0 200 OK\r\n\r\nuntil the end",                                                           PeerClose, "/close",    0, 5 },
+    { "HTTP/1.1 204 No Content\r\n\r\n",                                                                PeerNext,  "/204"       },
+  };
+
+  corRestClientInit(4, 30, NULL);
+  port = peerStart(answers, 5);
+  COR_CHECK_INT(sendTo(CorVerbGet, "/interim"), 0);
+  COR_CHECK_INT(resp.statusCode, 201);
+  COR_CHECK_STR(corRestClientResponseHeader(&resp, "location"), "/b");
+  COR_CHECK_INT(sendTo(CorVerbGet, "/chunked"), 0);
+  COR_CHECK_STR(resp.body, "abcde");
+  COR_CHECK_INT(sendTo(CorVerbGet, "/slow"), 0);
+  COR_CHECK_STR(resp.body, "slow");
+  COR_CHECK_INT(sendTo(CorVerbGet, "/204"), 0);
+  COR_CHECK_INT(resp.statusCode, 204);
+  COR_CHECK_INT(peerConnections(), 1);
+  COR_CHECK_INT(sendTo(CorVerbGet, "/close"), 0);
+  COR_CHECK_STR(resp.body, "until the end");
+  COR_CHECK_INT(sendTo(CorVerbGet, "/204"), 0);
+  COR_CHECK_INT(peerConnections(), 2);
+  end();
+}
+
+
+
+COR_TEST(responsesBad)
+{
+  static const PeerAnswer answers[] =
+  {
+    { "SSH-2.0-x\r\n",                                                            PeerNext,  "/garbage"  },
+    { "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf",                        PeerClose, "/cut"      },
+    { "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf",                        PeerReset, "/reset"    },
+    { "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf",                        PeerMute,  "/mute"     },
+    { "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab",             PeerClose, "/cutChunk" },
+    { "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n",             PeerNext,  "/badChunk" },
+    { NULL,                                                                       PeerClose, "/nothing"  },
+    { "HTTP/1.1 200 OK",                                                          PeerClose, "/line"     }
+  };
+  static const struct { const char* path; int error; } v[] =
+  {
+    { "/garbage", CORR_ERR_PARSE }, { "/cut", CORR_ERR_CLOSED }, { "/mute", CORR_ERR_TIMEOUT }, { "/cutChunk", CORR_ERR_CLOSED },
+    { "/badChunk", CORR_ERR_PARSE }, { "/nothing", CORR_ERR_CLOSED }, { "/line", CORR_ERR_CLOSED }
+  };
+
+  port = peerStart(answers, 8);
+  for (int ix = 0; ix < 7; ix++)
+  {
+    corRestClientRequestInit(&req, CorVerbGet, urlOf(v[ix].path), NULL);
+    corRestClientRequestTimeout(&req, 1000, 200);
+    int r = corRestClientSend(&req, &resp);
+
+    if (r != v[ix].error)
+      printf("  %s: %d %s\n", v[ix].path, r, resp.errorDetail);
+    COR_CHECK_INT(r, v[ix].error);
+    COR_CHECK_INT(resp.error, v[ix].error);
+    COR_CHECK_INT(resp.statusCode, 0);
+    COR_CHECK(resp.errorDetail[0] != 0);
+    corRestClientResponseCleanup(&resp);
+  }
+
+  int r = sendTo(CorVerbGet, "/reset");                                           // the RST may be seen before the bytes
+  COR_CHECK((r == CORR_ERR_RECV) || (r == CORR_ERR_CLOSED));
+  end();
+}
+
+
+
 COR_TEST(connectFails)
 {
   int fd = peerListen(&port);

@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // A request through the services: what is checked, in which order, and what is answered (corRestInit.c) - run by
-// corRestRunJson, without an HTTP server
+// corRestRunJson and corRestProcessInProcess, without an HTTP server
 //
 #include <errno.h>                                // EAGAIN
 #include <limits.h>                               // INT_MAX
@@ -260,11 +260,35 @@ COR_TEST(verbsAndPaths)
 
 
 
+//
+// Every header before the 405's: it is there all the same (the hooks may have added any number)
+//
 static void tenHeaders(void)
 {
   for (int ix = 0; ix < 10; ix++)
     corRestOutHeaderAdd("X-H", "1");
 }
+
+COR_TEST(manyHeaders)
+{
+  start();
+  corRestSetPreDispatchHook(tenHeaders);
+  COR_CHECK_INT(ask("POST", "/get", NULL, NULL), 405);
+  COR_CHECK(strstr(headers, "Allow: GET, HEAD, OPTIONS\n") != NULL);
+  COR_CHECK(strstr(headers, "X-H: 1\n") != NULL);
+  COR_CHECK_INT(ask("OPTIONS", "/get", NULL, NULL), 204);
+  COR_CHECK(strstr(headers, "Allow: GET, HEAD, OPTIONS\n") != NULL);
+  corRestSetPreDispatchHook(NULL);
+
+  CorRestKeyValue hV[50];
+
+  for (int ix = 0; ix < 50; ix++)
+    hV[ix] = (CorRestKeyValue) { (ix == 49)? "Accept" : "X-In", "z" };
+  COR_CHECK_INT(askWith("GET", "/get", NULL, NULL, hV, 50), 200);
+  end();
+}
+
+
 
 COR_TEST(contentTypes)
 {
@@ -380,6 +404,107 @@ COR_TEST(urlParameters)
   COR_CHECK_INT(ask("GET", "/get?what=T", NULL, NULL), 200);
   end();
 }
+
+
+
+//
+// A query of very many parameters: memory for them, not for the square of them
+//
+COR_TEST(manyParameters)
+{
+  CorRestState state;
+  int          n   = 20000;
+  char*        url = (char*) malloc(3 * n + 10);
+  int          o   = sprintf(url, "/get?");
+
+  for (int ix = 0; ix < n; ix++)
+    o += sprintf(&url[o], "a&");
+
+  corRestP = &state;
+  corRestStateInit(NULL, url, "GET");
+  corRestUriParamsParse();
+  COR_CHECK_INT(corRest.in.uriParamCount, n);
+  for (int ix = 0; ix < n; ix++)
+    corRestHttpHeaderAdd("X-In", "z");
+  COR_CHECK_INT(corRest.in.httpHeaderCount, n);
+  for (int ix = 0; ix < n; ix++)
+    COR_CHECK(corRestOutHeaderAdd("X-Out", "z"));
+  COR_CHECK_INT(corRest.out.headerCount, n);
+  COR_CHECK((corRest.kalloc.bytesUsed > 3 * n * (int) sizeof(CorRestKeyValue)) && (corRest.kalloc.bytesUsed < 12 * n * (int) sizeof(CorRestKeyValue)));
+  corRestStateRelease();
+  corRestP = NULL;
+  free(url);
+}
+
+
+
+COR_TEST(pretty)
+{
+  static const struct { const char* value; int spaces; } v[] =
+  {
+    { "2", 2 }, { "1", 1 }, { "16", 16 }, { "17", 16 }, { "2000000", 16 }, { "2147483647", 16 }, { "2147483648", 16 }, { "4294967298", 16 },
+    { "99999999999999999999999", 16 }, { "0", 0 }, { "-1", 0 }, { "-2147483648", 0 }, { "-99999999999999999999999", 0 }, { "", 0 }, { "x", 0 }, { "3x", 3 }
+  };
+  char path[100];
+
+  start();
+  for (unsigned int ix = 0; ix < sizeof(v) / sizeof(v[0]); ix++)
+  {
+    char want[100];
+
+    snprintf(path, sizeof(path), "/get?pretty=%s", v[ix].value);
+    COR_CHECK_INT(ask("GET", path, NULL, NULL), 200);
+    if (v[ix].spaces == 0)
+      snprintf(want, sizeof(want), "{\"a\":\"b\",\"c\":[]}");
+    else
+      snprintf(want, sizeof(want), "{\n%*s\"a\": \"b\",\n", v[ix].spaces, "");
+    if (strncmp(body, want, strlen(want)) != 0)
+    {
+      printf("  pretty=%s\n", v[ix].value);
+      COR_CHECK_STR(body, want);
+    }
+  }
+
+  //
+  // It is no parameter for the service - wherever it is, and as often as it is there
+  //
+  COR_CHECK_INT(ask("GET", "/params?pretty=1&limit=1&pretty=2", NULL, NULL), 200);
+  COR_CHECK_INT(ask("GET", "/params?limit=1&pretty=2&offset=1", NULL, NULL), 200);
+
+  corRestSetPrettySpaces(3);
+  COR_CHECK_INT(ask("GET", "/get", NULL, NULL), 200);
+  COR_CHECK(strncmp(body, "{\n   \"a\"", 8) == 0);
+  COR_CHECK_INT(ask("GET", "/get?pretty=0", NULL, NULL), 200);
+  COR_CHECK_STR(body, "{\"a\":\"b\",\"c\":[]}");
+  corRestSetPrettySpaces(0);
+  end();
+}
+
+#if defined(__linux__)    // mocks
+static int sizeAnswer;
+static int hugeSize(CorJson* cjP, CorNode* nodeP) { return sizeAnswer; }
+static int hugeFastSize(CorNode* nodeP)           { return sizeAnswer; }
+
+COR_TEST(tooBigToRender)
+{
+  static const int sizeV[] = { INT_MAX, INT_MAX - 1, -1, INT_MIN };
+
+  start();
+  corJsonRenderSizeMock     = hugeSize;
+  corJsonFastRenderSizeMock = hugeFastSize;
+  for (int ix = 0; ix < 8; ix++)
+  {
+    if (ix % 4 == 1)
+      continue;                                                                   // 2 GB, if there is that much
+    sizeAnswer = sizeV[ix % 4];
+    COR_CHECK_INT(ask("GET", (ix < 4)? "/get" : "/get?pretty=2", NULL, NULL), 500);
+    COR_CHECK_INT(bodyLen, 0);
+  }
+  corJsonRenderSizeMock     = NULL;
+  corJsonFastRenderSizeMock = NULL;
+  end();
+}
+#endif  // mocks
 
 
 
@@ -631,9 +756,89 @@ COR_TEST(contentLength)
 
 
 
+// ----------------------------------------------------------------------------------------------------------------------------
+//
+// In process
+//
+static CorAlloc         ka;
+static char             kaBuf[1000];
+static char*            rBody;
+static int              rLen;
+static CorRestKeyValue* rHeaderV;
+static int              rHeaders;
+
+static int inProcess(CorRestVerb verb, const char* path, const char* b)
+{
+  CorRestKeyValue hV[] = { { "Content-Type", JSON } };
+
+  return corRestProcessInProcess(verb, path, hV, 1, b, (b != NULL)? strlen(b) : 0, &ka, &rBody, &rLen, &rHeaderV, &rHeaders);
+}
+
+static int  deepest;
+static bool againS(void)
+{
+  int s = inProcess(CorVerbGet, "/again", NULL);
+
+  if (s == -1)
+    deepest = corRest.selfForwardDepth;
+  corRest.out.httpStatusCode = 204;
+  return true;
+}
+
+static bool outerS(void)
+{
+  uint64_t t = corRest.requestStartTime;
+
+  COR_CHECK_INT(inProcess(CorVerbPost, "/admin/echo?limit=1", "{\"a\":[1]}"), 200);
+  COR_CHECK_STR(rBody, "{\"a\":[1]}");
+  COR_CHECK_INT(rLen, 9);
+  COR_CHECK_INT(rHeaders, 0);
+  COR_CHECK(corRest.requestStartTime == t);
+  COR_CHECK_STR(corRest.in.urlPath, "/outer");
+  return getS();
+}
+
+COR_TEST(selfForward)
+{
+  static CorRestServiceSimplified more[] =
+  {
+    S(CorVerbGet,  "/again",      againS, ALL, 0, NULL, { 0 }, NULL, NULL, 0),
+    S(CorVerbGet,  "/outer",      outerS, ALL, 0, NULL, { 0 }, NULL, NULL, 0),
+    S(CorVerbGet,  "/problem",    problemS, ALL, 0, NULL, { 0 }, NULL, NULL, 0),
+    S(CorVerbPost, "/admin/echo", echoS,  ALL, 0, NULL, { 0 }, NULL, NULL, 0)
+  };
+
+  corAllocBufferInit(&ka, kaBuf, sizeof(kaBuf), 4096, NULL, "test");
+  COR_CHECK_INT(corRestPrepare(more, 4, 1), 0);
+  corRestSetUserDataHooks(dataAlloc, dataFree);
+  corRestSetPostResponseHook(after);
+  COR_CHECK_INT(ask("GET", "/outer", NULL, NULL), 200);
+  COR_CHECK_STR(seen, "after;after;");
+  COR_CHECK_INT(ask("GET", "/again", NULL, NULL), 204);
+  COR_CHECK_INT(deepest, 8);
+
+  //
+  // Not inside a request: one all the same
+  //
+  corRestP = NULL;
+  COR_CHECK_INT(inProcess(CorVerbGet, "/problem", NULL), 403);
+  COR_CHECK_INT(rHeaders, 1);
+  COR_CHECK_STR(rHeaderV[0].key, "X-Kept");
+  COR_CHECK(corRestP == NULL);
+  COR_CHECK_INT(inProcess(CorVerbGet, "/again", "x"), 204);
+  COR_CHECK(rBody == NULL);
+  COR_CHECK_INT(corRestProcessInProcess(CorVerbGet, "/problem", NULL, 0, NULL, 0, &ka, NULL, NULL, NULL, NULL), 403);
+  COR_CHECK_INT(datas, 0);
+  corRestSetPostResponseHook(NULL);
+  corAllocBufferReset(&ka, false);
+  end();
+}
+
+
+
 #if defined(__linux__)    // mocks
 //
-// The memory a thread gets: so many allocations, then none
+// Out of memory: the request is refused - it is not run without its body, or without a parameter
 //
 static __thread int  allowed   = -1;               // -1: all
 static __thread int  refused;
@@ -651,6 +856,85 @@ static void allocsFail(bool on)
   strdupMock         = on? strdupSome : NULL;
   corAllocMock       = on? corAllocSome : NULL;
   corAllocNoZeroMock = on? corAllocNoZeroSome : NULL;
+}
+
+static bool wholeS(void)                                                                    // it has all that was sent, or it is not called
+{
+  ++calls;
+  COR_CHECK(corRest.in.requestTree != NULL);
+  COR_CHECK_INT(corRest.in.uriParamCount, 14);
+  COR_CHECK_INT(corRest.in.httpHeaderCount, 13);
+  corRest.out.payload     = "ok";
+  corRest.out.payloadSize = 2;
+  return true;
+}
+
+COR_TEST(outOfMemory)
+{
+  static CorRestServiceSimplified whole[] = { S(CorVerbPost, "/whole", wholeS, ALL, 1, NULL, { 0 }, NULL, NULL, 0) };
+  static const char*              paths[] = { "/whole?a=1&b&c&d&e&f&g&h&i&j&k&l&m&n", "/nothing", "/who" };
+  CorRestKeyValue                 hV[12];
+
+  for (int ix = 0; ix < 12; ix++)
+    hV[ix] = (CorRestKeyValue) { "X-In", "z" };
+  COR_CHECK_INT(corRestPrepare(whole, 1, 1), 0);
+
+  for (int px = 0; px < 2; px++)
+  {
+    int n;
+
+    for (n = 0; n < 200; n++)
+    {
+      refused = 0;
+      allowed = n;
+      allocsFail(true);
+
+      CorRestKeyValue v[13];
+
+      memcpy(&v[1], hV, sizeof(hV));
+      v[0]    = (CorRestKeyValue) { "Content-Type", JSON };
+      calls   = 0;
+      answers = 0;
+      corRestRunJson((px == 0)? "POST" : "GET", paths[px], v, 13, (px == 0)? "{\"a\":1}" : NULL, (px == 0)? 7 : 0, respond, NULL);
+      allowed = -1;
+      allocsFail(false);
+      COR_CHECK_INT(answers, 1);
+      if (refused == 0)
+        break;
+      if (px == 0)
+        COR_CHECK((status >= 500) || (status == 400) || (calls == 1));
+      COR_CHECK((status != 200) || (calls == 1));
+    }
+    COR_CHECK((n > 4) && (n < 200));
+    COR_CHECK_INT(status, (px == 0)? 200 : 404);
+  }
+
+  //
+  // In process
+  //
+  corAllocBufferInit(&ka, kaBuf, sizeof(kaBuf), 4096, NULL, "test");
+  for (int n = 0; n < 200; n++)
+  {
+    refused = 0;
+    calls   = 0;
+    allowed = n;
+    allocsFail(true);
+
+    CorRestKeyValue v[13];
+
+    memcpy(&v[1], hV, sizeof(hV));
+    v[0] = (CorRestKeyValue) { "Content-Type", JSON };
+
+    int r = corRestProcessInProcess(CorVerbPost, paths[0], v, 13, "{\"a\":1}", 7, &ka, &rBody, &rLen, &rHeaderV, &rHeaders);
+
+    allowed = -1;
+    allocsFail(false);
+    if (refused == 0)
+      break;
+    COR_CHECK((r == -1) || (r >= 400) || (calls == 1));
+  }
+  corAllocBufferReset(&ka, false);
+  end();
 }
 #endif  // mocks
 

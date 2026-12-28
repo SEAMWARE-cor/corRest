@@ -979,7 +979,6 @@ COR_TEST(startFails)
 
 
 
-#if COR_HTTP_SERVER_MHD && COR_WITH_STREAM
 static volatile int allowed = -1;                  // allocations, of the server's threads; -1: all
 static volatile int refused;
 static bool  may(void)
@@ -992,8 +991,91 @@ static bool  may(void)
   __atomic_add_fetch(&refused, 1, __ATOMIC_RELAXED);
   return false;
 }
+static void* mallocSome(size_t size)                                { return may()? __real_malloc(size) : NULL; }
+static void* callocSome(size_t n, size_t size)                      { return may()? __real_calloc(n, size) : NULL; }
 static void* reallocSome(void* p, size_t size)                      { return may()? __real_realloc(p, size) : NULL; }
+static char* strdupSome(const char* str)                            { return may()? __real_strdup(str) : NULL; }
+static char* corAllocSome(CorAlloc* kaP, unsigned long long size)   { return may()? __real_corAlloc(kaP, size) : NULL; }
+
+COR_TEST(outOfMemory)
+{
+  static const char* requestV[] =
+  {
+    "POST /echo?a=1&b=2 HTTP/1.1\r\nHost: h\r\nContent-Type: text/plain\r\nX-1: 1\r\nX-2: 2\r\nContent-Length: 4\r\n" END "body",
+    "GET /get/a%3Fb HTTP/1.1\r\nHost: h\r\n" END,
+    UPGRADE,
+#if COR_WITH_STREAM
+    STREAM
 #endif
+  };
+
+  testThread = true;
+  corRestSetUpgradeHook(upgrade);
+  EVERY_SERVER(s)
+  {
+    for (int mode = 0; mode < 2; mode++)
+    {
+      corRestSetCoroutineHook((mode == 1)? yes : NULL);
+      corRestSetFinishCoroutineHook((mode == 1)? yes : NULL);
+      start(1);
+      for (unsigned int rx = 0; rx < sizeof(requestV) / sizeof(requestV[0]); rx++)
+      {
+        int n;
+
+        if ((s == Builtin) && (rx == 2))                                          // below
+          continue;
+        for (n = 0; n < 200; n++)
+        {
+          refused        = 0;
+          allowed        = n;
+          opened         = 0;
+          streamP        = NULL;
+          mallocMock     = mallocSome;
+          callocMock     = callocSome;
+          reallocMock    = reallocSome;
+          strdupMock     = strdupSome;
+          corAllocMock   = corAllocSome;
+
+          int fd = openAndSend(requestV[rx]);
+
+          if (rx == 3)
+          {
+            for (int ix = 0; (ix < 50) && (opened == 0); ix++)
+              peerSleepMs(1);
+            if (streamP != NULL)
+            {
+              corRestStreamWrite(streamP, "xyz", 3);
+              corRestStreamEnd(streamP);
+            }
+          }
+          out[peerRead(fd, out, sizeof(out) - 1, 500)] = 0;
+          allowed      = -1;
+          mallocMock   = NULL;
+          callocMock   = NULL;
+          reallocMock  = NULL;
+          strdupMock   = NULL;
+          corAllocMock = NULL;
+          close(fd);
+
+          int status = (out[0] == 0)? 0 : atoi(&out[9]);
+
+          if ((status == 200) && (rx == 0))
+            COR_CHECK(has("\r\n\r\nbody"));
+          if (refused == 0)
+          {
+            COR_CHECK_INT(status, (rx == 2)? 101 : 200);
+            break;
+          }
+        }
+        COR_CHECK(n < 200);
+      }
+      COR_CHECK_INT(ask("GET /get HTTP/1.1\r\nHost: h\r\n" END), 200);
+      corRestStop();
+    }
+  }
+}
+
+
 
 #if COR_HTTP_SERVER_BUILTIN
 static void* mallocNoUpgrade(size_t size)                           // no memory for the two pointers of an upgrade
@@ -1027,6 +1109,34 @@ COR_TEST(upgradeOutOfMemory)
 COR_TEST(selectUnknown)
 {
   COR_CHECK(corRestBackendSelect("another") == false);
+}
+#endif
+
+
+
+//
+// A body's length is an int
+//
+#if COR_HTTP_SERVER_MHD
+static void* dataHugeBody(void)                                     // as if so much of the body were in already
+{
+  corRest.in.payloadSize = 0x7fffffff - 8200;
+  return malloc(1);
+}
+
+COR_TEST(hugeBody)
+{
+  EVERY_SERVER(s)
+  {
+    if (s == Builtin)
+      continue;
+    corRestSetMaxRequestSize(0);
+    corRestSetUserDataHooks(dataHugeBody, free);
+    start(1);
+    COR_CHECK_INT(ask("POST /echo HTTP/1.1\r\nHost: h\r\nContent-Type: text/plain\r\nContent-Length: 10\r\n" END "0123456789"), 413);
+    COR_CHECK(has("exceeds 2 GiB"));
+    corRestStop();
+  }
 }
 #endif
 

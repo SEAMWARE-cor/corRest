@@ -107,6 +107,109 @@ COR_TEST(api)
 
 
 
+COR_TEST(many)
+{
+  static const PeerAnswer answers[] =
+  {
+    { OK("3\r\n\r\none"),                                                                             PeerNext,  "/one"               },
+    { OK("3\r\n\r\ntwo"),                                                                             PeerNext,  "/two",     0, 1     },
+    { "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nth\r\n3\r\nree\r\n0\r\n\r\n",        PeerNext,  "/three",   0, 1     },
+    { "HTTP/1.0 200 OK\r\n\r\nfour",                                                                  PeerClose, "/four",    0, 0, 20 },
+    { "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nfive",         PeerNext,  "/five"              },
+    { "HTTP/1.1 304 Not Modified\r\nContent-Length: 500\r\n\r\n",                                     PeerNext,  "/six"               },
+    { OK("500\r\n\r\n"),                                                                              PeerNext,  "/seven"             }
+  };
+  static CorRestKeyValue headerV[2] = { { "X-One", "1" }, { "X-Two", NULL } };
+  char                   expected[300];
+
+  corRestClientInit(4, 30, "UnitTest/1");
+  port = peerStart(answers, 7);
+  begin(8);
+  corRestClientMultiMaxResponse(multiP, -1);
+  add(CorVerbGet, "/one?x=y#frag", NULL);
+  add(CorVerbGet, "/two",   NULL);
+  add(CorVerbGet, "/three", NULL);
+  add(CorVerbGet, "/four",  NULL);
+  add(CorVerbGet, "/five",  NULL);
+  add(CorVerbGet, "/six",   NULL);
+  add(CorVerbHead, "/seven", NULL);
+  strcpy(urlV[0], "http://a.b/");                                                 // the url is the caller's until it has been performed
+  snprintf(urlV[0], sizeof(urlV[0]), "http://127.0.0.1:%d/one", port);
+
+  long long start = peerNowMs();
+
+  COR_CHECK_INT(corRestClientMultiPerform(multiP, 5000), 7);
+  COR_CHECK(peerNowMs() - start < 2000);
+
+  for (int ix = 0; ix < 7; ix++)
+    check(ix, 0);
+
+  COR_CHECK_STR(body(0), "one");
+  COR_CHECK_STR(body(1), "two");
+  COR_CHECK_STR(body(2), "three");
+  COR_CHECK_STR(body(3), "four");
+  COR_CHECK_STR(body(4), "five");
+  COR_CHECK_INT(response(4)->statusCode, 404);
+  COR_CHECK_INT(response(5)->statusCode, 304);
+  COR_CHECK_INT(response(6)->statusCode, 200);
+  COR_CHECK_INT(peerConnections(), 7);
+
+  //
+  // The connections again: all but the one that was closed
+  //
+  begin(2);
+  snprintf(urlV[0], sizeof(urlV[0]), "http://127.0.0.1:%d/one", port);
+  corRestClientMultiAdd(multiP, CorVerbPost, urlV[0], headerV, 2, "hello!", 5, NULL, NULL);
+  COR_CHECK_INT(corRestClientMultiPerform(multiP, 5000), 1);
+  check(0, 0);
+  COR_CHECK_STR(body(0), "one");
+  COR_CHECK_INT(peerConnections(), 7);
+  snprintf(expected, sizeof(expected), "POST /one HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUser-Agent: UnitTest/1\r\nX-One: 1\r\nX-Two: \r\nContent-Length: 5\r\n\r\nhello", port);
+  COR_CHECK_STR(peerRequest(7), expected);
+  end();
+}
+
+
+
+COR_TEST(bad)
+{
+  static const PeerAnswer answers[] =
+  {
+    { "SSH-2.0-x\r\n",                                                 PeerNext,  "/garbage"          },
+    { OK("10\r\n\r\nhalf"),                                            PeerClose, "/cut",      0, 10  },
+    { OK("10\r\nConnection: close\r\n\r\nhalf"),                       PeerClose, "/cutClose"         },
+    { "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab",  PeerClose, "/cutChunk"         },
+    { NULL,                                                            PeerClose, "/nothing"          },
+    { OK("10\r\n\r\nhalf"),                                            PeerMute,  "/mute"             },
+    { "HTTP/1.1 200",                                                  PeerClose, "/line"             }
+  };
+
+  port = peerStart(answers, 7);
+  begin(8);
+  add(CorVerbGet, "/garbage",  NULL);
+  add(CorVerbGet, "/cut",      NULL);
+  add(CorVerbGet, "/cutClose", NULL);
+  add(CorVerbGet, "/cutChunk", NULL);
+  add(CorVerbGet, "/nothing",  NULL);
+  add(CorVerbGet, "/mute",     NULL);
+  add(CorVerbGet, "/line",     NULL);
+  add(CorVerbGet, "/",         NULL);
+  strcpy(urlV[7], "ftp://a/");
+  COR_CHECK_INT(corRestClientMultiPerform(multiP, 300), 8);
+
+  check(0, CORR_ERR_PARSE);
+  check(1, CORR_ERR_CLOSED);
+  check(2, CORR_ERR_CLOSED);
+  check(3, CORR_ERR_CLOSED);
+  check(4, CORR_ERR_CLOSED);
+  check(5, CORR_ERR_TIMEOUT);
+  check(6, CORR_ERR_CLOSED);
+  check(7, CORR_ERR_URL);
+  end();
+}
+
+
+
 COR_TEST(headerWithLineBreak)
 {
   static CorRestKeyValue headerV[1] = { { "X-One", "1\r\nX-Two: 2" } };
@@ -194,6 +297,36 @@ COR_TEST(bigBothWays)
 
 
 //
+// A connection of the pool that the peer closed: a new one, once
+//
+COR_TEST(poolStale)
+{
+  static const PeerAnswer answers[] =
+  {
+    { OK("1\r\n\r\n1") }, { NULL, PeerClose }, { OK("1\r\n\r\n2") }, { OK("9\r\n\r\nhalf"), PeerClose }
+  };
+  static const struct { int error; const char* body; } v[] = { { 0, "1" }, { 0, "2" }, { CORR_ERR_CLOSED, "(none)" } };
+
+  corRestClientInit(4, 30, NULL);
+  port = peerStart(answers, 4);
+
+  for (int ix = 0; ix < 3; ix++)
+  {
+    begin(1);
+    add(CorVerbGet, "/", NULL);
+    COR_CHECK_INT(corRestClientMultiPerform(multiP, 5000), 1);
+    check(0, v[ix].error);
+    COR_CHECK_STR(body(0), v[ix].body);
+  }
+
+  COR_CHECK_INT(peerRequests(), 4);
+  COR_CHECK_INT(peerConnections(), 2);
+  end();
+}
+
+
+
+//
 // ... and that peer is gone: the port refuses
 //
 COR_TEST(poolStaleRefused)
@@ -221,6 +354,47 @@ COR_TEST(poolStaleRefused)
 //
 // TLS
 //
+COR_TEST(tls)
+{
+  static char             big[50000];
+  static const PeerAnswer answers[] =
+  {
+    { OK("3\r\n\r\none"), PeerNext, "/one" }, { big, PeerNext, "/big" }, { OK("9\r\n\r\ncut"), PeerClose, "/cut" }
+  };
+  static char             sent[100001];
+
+  int len = sprintf(big, OK("40000\r\n\r\n"));
+  memset(&big[len], 'x', 40000);
+  memset(sent, 's', 100000);
+
+  scheme = "https";
+  corRestClientTlsInsecureSet(true);
+  corRestClientInit(4, 30, NULL);
+  port = peerTlsStart(answers, 3);
+
+  for (int turn = 0; turn < 2; turn++)
+  {
+    begin(3);
+    add(CorVerbPost, "/one", sent);
+    add(CorVerbGet, "/big", NULL);
+    COR_CHECK_INT(corRestClientMultiPerform(multiP, 5000), 2);
+    check(0, 0);
+    check(1, 0);
+    COR_CHECK_STR(body(0), "one");
+    COR_CHECK_INT(response(1)->bodyLen, 40000);
+    COR_CHECK_INT(peerConnections(), 2);                                          // the second time, the same two
+  }
+  COR_CHECK((strstr(peerRequest(0), "\r\n\r\nssss") != NULL) || (strstr(peerRequest(1), "\r\n\r\nssss") != NULL));
+
+  begin(1);
+  add(CorVerbGet, "/cut", NULL);
+  COR_CHECK_INT(corRestClientMultiPerform(multiP, 5000), 1);
+  check(0, CORR_ERR_CLOSED);
+  end();
+}
+
+
+
 //
 // One peer accepts the connection and never answers the TLS handshake: its request times out, the other's is answered
 //
@@ -268,6 +442,46 @@ COR_TEST(tlsFails)
   add(CorVerbGet, "/", NULL);
   COR_CHECK_INT(corRestClientMultiPerform(multiP, 200), 1);
   COR_CHECK(response(0)->error != 0);
+  end();
+}
+
+
+
+// ----------------------------------------------------------------------------------------------------------------------------
+//
+// Inside a coroutine: the waits are the scheduler's
+//
+static int  coResult;
+static void coPerform(void* arg)                                                    { coResult = corRestClientMultiPerform(multiP, 5000); }
+static int  coWaits;
+static int  coWait(int fd, short events, int timeoutMs, short* reventsP)          { ++coWaits; corCoYield(); return 1; }
+static int  coWaitCancelled(int fd, short events, int timeoutMs, short* reventsP) { errno = ECANCELED; return -1; }
+
+COR_TEST(coroutine)
+{
+  static const PeerAnswer answers[] = { { OK("3\r\n\r\none"), PeerNext, "/one", 0, 1 } };
+
+  port = peerStart(answers, 1);
+  corRestCoWaitSet(coWait);
+  begin(1);
+  add(CorVerbGet, "/one", NULL);
+
+  CorCo* coP = corCoCreate(coPerform, NULL);
+
+  while (corCoResume(coP) == false)
+    peerSleepMs(1);
+  COR_CHECK_INT(coResult, 1);
+  COR_CHECK(coWaits > 1);
+  check(0, 0);
+  COR_CHECK_STR(body(0), "one");
+
+  corRestClientInit(1, 1, NULL);
+  corRestCoWaitSet(coWaitCancelled);                                              // the loop is stopping
+  begin(1);
+  add(CorVerbGet, "/one", NULL);
+  coP = corCoCreate(coPerform, NULL);
+  COR_CHECK_INT(corCoResume(coP), true);
+  check(0, CORR_ERR_RECV);
   end();
 }
 
