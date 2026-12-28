@@ -761,7 +761,7 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
       pthread_mutex_lock(&lP->mutex);
       granted = rw.granted;
 
-      if (rw.handle != NULL)                     // not woken (the loop is stopping): out of the list
+      if (w != 1)                                // not woken (the loop is stopping): out of the list, if still in it
       {
         RoomWait** rPP = &lP->roomHead;
         RoomWait*  prevP = NULL;
@@ -778,11 +778,8 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
           if (lP->roomTail == &rw)
             lP->roomTail = prevP;
         }
-        rw.handle = NULL;
+        break;                                   // no waiting any more
       }
-
-      if (w != 1)                                // the loop is stopping: no waiting any more
-        break;
     }
   }
 
