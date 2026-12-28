@@ -83,6 +83,7 @@
 #include "corRest/CorRestState.h"         // CorRestState, corRest
 #include "corRest/corRestStateInit.h"     // corRestStateInit, corRestUrlPathNormalize
 #include "corRest/corRestHooks.h"         // CorRestHook, ...
+#include "corRest/corRestProblem.h"       // COR_REST_ERROR_*, corRestProblem
 #include "corRest/corRestUrlValueEncode.h"  // corRestUrlValueDecode
 #include "corRest/corRestStream.h"        // CorRestStream, corRestStreamWrite, corRestStreamEnd
 #include "corRest/corRestBackend.h"       // Own interface
@@ -424,6 +425,8 @@ static void httpRequestCb(CorHttpConn* connP)
   // The verb string is corHttp's too - copied, like everything else below.
   corRest.in.verbString = corAllocStrdup(&corRest.kalloc, connP->method.s);
 
+  bool complete = (corRest.in.verbString != NULL);    // false: no memory for all of the request - it is not run
+
   //
   // The path arrived percent-ENCODED (MHD would have decoded it before we ever
   // saw it). Decoded here, on corRest's own strdup'd copy rather than in the
@@ -431,7 +434,8 @@ static void httpRequestCb(CorHttpConn* connP)
   // already separated - so a path containing `%3F` decodes to a '?' inside the
   // path, which is what it is, instead of splitting the URL in two.
   //
-  corRestUrlValueDecode(corRest.in.urlPath);
+  if (corRest.in.urlPath != NULL)
+    corRestUrlValueDecode(corRest.in.urlPath);
   corRestUrlPathNormalize();
 
   // Create this connection's application state (e.g. per-conn corNgsild),
@@ -450,9 +454,7 @@ static void httpRequestCb(CorHttpConn* connP)
 
   //
   // Request headers, COPIED into the request arena - see the note at the top of
-  // this file. A header that will not fit is dropped rather than borrowed: a
-  // missing header is a wrong answer, a dangling one is a crash under load
-  // weeks later.
+  // this file. No memory for one: the request is refused, not run without it.
   //
   for (int ix = 0; ix < connP->headers; ix++)
   {
@@ -461,6 +463,8 @@ static void httpRequestCb(CorHttpConn* connP)
 
     if ((key != NULL) && (value != NULL))
       corRestHttpHeaderAdd(key, value);
+    else
+      complete = false;
   }
 
   //
@@ -498,9 +502,19 @@ static void httpRequestCb(CorHttpConn* connP)
       corRestUriParamsParse();
       corRest.in.urlParams = NULL;
     }
+    else
+      complete = false;
   }
 
   corRestBodyPolicyCheck(corRest.in.urlPath, corHttpHeader(connP, "Content-Length"));
+
+  //
+  // A body over corHttp's cap was never read (corRestBackendStart): a 413 on every path, not only where
+  // corRestBodyPolicyCheck looks at the length
+  //
+  if ((connP->bodyRefused == true) && (corRest.out.httpStatusCode != 413))
+    corRestProblem(413, COR_REST_ERROR_REQUEST_LENGTH, "Request Entity Too Large",
+                   "request body exceeds broker limit of %llu bytes", corRestMaxRequestSize);
 
   //
   // An upgrade (CorRestUpgradeHook): accepted - the 101, and the socket to the application once it is
@@ -515,6 +529,12 @@ static void httpRequestCb(CorHttpConn* connP)
 
     if ((take != NULL) && (builtinUpgrade(connP, take, ctx) == true))
       return;
+
+    if (take != NULL)                                // no memory for it: the 101's headers are not the 500's
+    {
+      complete                = false;
+      corRest.out.headerCount = 0;
+    }
 
     corRest.upgradeRefused = true;
   }
@@ -538,7 +558,12 @@ static void httpRequestCb(CorHttpConn* connP)
       corRest.in.payload     = body;
       corRest.in.payloadSize = connP->body.len;
     }
+    else
+      complete = false;
   }
+
+  if (complete == false)
+    corRestProblem(500, COR_REST_ERROR_INTERNAL, "Internal Error", "out of memory");
 
   if (corRestAsyncDispatch() == true)
   {
