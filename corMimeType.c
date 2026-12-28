@@ -36,16 +36,16 @@ CorMimeType corMimeTypeParse(const char* contentType)
 
   // longest first so "ld+json"/"geo+json" win over a "json" prefix test
   if (strncasecmp(contentType, "application/merge-patch+json", 28) == 0 &&
-      (contentType[28] == 0 || contentType[28] == ';' || contentType[28] == ' '))
+      (contentType[28] == 0 || contentType[28] == ';' || contentType[28] == ' ' || contentType[28] == '\t'))
     return CorMimeMergePatchJson;
   if (strncasecmp(contentType, "application/geo+json", 20) == 0 &&
-      (contentType[20] == 0 || contentType[20] == ';' || contentType[20] == ' '))
+      (contentType[20] == 0 || contentType[20] == ';' || contentType[20] == ' ' || contentType[20] == '\t'))
     return CorMimeGeoJson;
   if (strncasecmp(contentType, "application/ld+json", 19) == 0 &&
-      (contentType[19] == 0 || contentType[19] == ';' || contentType[19] == ' '))
+      (contentType[19] == 0 || contentType[19] == ';' || contentType[19] == ' ' || contentType[19] == '\t'))
     return CorMimeLdJson;
   if (strncasecmp(contentType, "application/json", 16) == 0 &&
-      (contentType[16] == 0 || contentType[16] == ';' || contentType[16] == ' '))
+      (contentType[16] == 0 || contentType[16] == ';' || contentType[16] == ' ' || contentType[16] == '\t'))
     return CorMimeJson;
 
   return CorMimeNone;
@@ -144,13 +144,44 @@ static double extractQ(const char* params, const char* entryEnd)
 
 // -----------------------------------------------------------------------------
 //
-// corAcceptParse - q-weighted Accept-header parsing for the three NGSI-LD media
-// types. Highest q wins; equal q → first-listed wins; q=0 excludes a type.
-// "*/*" and "application/*" count as q for json (the default representation).
+// AcceptWeight - what an Accept header says about one of the media types
 //
-//   - NULL or empty Accept           → CorMimeJson (TS 104-176 § 6.2.2: default)
-//   - one of the three is acceptable → corresponding type, highest q wins
-//   - none of the three is acceptable → CorMimeNone  (TS 104-176 § 6.2.2: 406)
+typedef struct AcceptWeight
+{
+  int    specific;   // How precise the media range is that the weight is from: 3 the type itself, 2 application/*, 1 */*, 0 none
+  double q;
+  int    entry;      // The entry of the header it is from
+} AcceptWeight;
+
+
+
+// -----------------------------------------------------------------------------
+//
+// acceptWeight - a media range that matches the type: it counts if no more precise one has, or, as precise, a higher weight
+//
+static void acceptWeight(AcceptWeight* wP, int specific, double q, int entry)
+{
+  if ((specific > wP->specific) || ((specific == wP->specific) && (q > wP->q)))
+  {
+    wP->specific = specific;
+    wP->q        = q;
+    wP->entry    = entry;
+  }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corAcceptParse - q-weighted Accept-header parsing for the three NGSI-LD media types
+//
+// The weight of a type is that of the most specific media range that matches it (RFC 9110 § 12.5.1): the type itself,
+// then "application/*", then "*/*". Highest weight wins; equal weights: the first listed wins, and of the types that one
+// wildcard stands for json, ld+json, geo+json, in that order (TS 104-176 § 6.2.2). Weight 0 excludes a type.
+//
+//   - NULL or empty Accept            -> CorMimeJson (TS 104-176 § 6.2.2: default)
+//   - one of the three is acceptable  -> that type
+//   - none of the three is acceptable -> CorMimeNone (TS 104-176 § 6.2.2: 406)
 //
 // geo+json by itself counts as "acceptable" here; the route layer enforces the
 // "geo+json-only is 406 outside Retrieve/Query Entity" rule.
@@ -160,18 +191,12 @@ CorMimeType corAcceptParse(const char* acceptHeader)
   if (acceptHeader == NULL || *acceptHeader == 0)
     return CorMimeJson;
 
-  // Track best-q-so-far per type. -1.0 means "not seen / excluded".
-  double qJson    = -1.0;
-  double qLdJson  = -1.0;
-  double qGeoJson = -1.0;
+  static const CorMimeType typeV[3] = { CorMimeJson, CorMimeLdJson, CorMimeGeoJson };
+  AcceptWeight             weightV[3];
+  const char*              p     = acceptHeader;
+  int                      entry = 0;
 
-  // Order-of-first-appearance per type, for tie-breaking on equal q.
-  int orderJson    = -1;
-  int orderLdJson  = -1;
-  int orderGeoJson = -1;
-
-  const char* p     = acceptHeader;
-  int         entry = 0;
+  memset(weightV, 0, sizeof(weightV));
 
   while (*p != 0)
   {
@@ -186,60 +211,33 @@ CorMimeType corAcceptParse(const char* acceptHeader)
     const char* nameEnd = p;
     while (nameEnd < entryEnd && *nameEnd != ';' && *nameEnd != ' ' && *nameEnd != '\t') nameEnd++;
 
-    double q = extractQ(nameEnd, entryEnd);
+    double q        = extractQ(nameEnd, entryEnd);
+    int    wildcard = 0;
 
-    CorMimeType t  = CorMimeNone;
-    bool       wildcardJson = false;
+    if      (nameMatches(p, nameEnd, "application/geo+json")) acceptWeight(&weightV[2], 3, q, entry);
+    else if (nameMatches(p, nameEnd, "application/ld+json"))  acceptWeight(&weightV[1], 3, q, entry);
+    else if (nameMatches(p, nameEnd, "application/json"))     acceptWeight(&weightV[0], 3, q, entry);
+    else if (nameMatches(p, nameEnd, "application/*"))        wildcard = 2;
+    else if (nameMatches(p, nameEnd, "*/*"))                  wildcard = 1;
 
-    if      (nameMatches(p, nameEnd, "application/geo+json")) t = CorMimeGeoJson;
-    else if (nameMatches(p, nameEnd, "application/ld+json"))  t = CorMimeLdJson;
-    else if (nameMatches(p, nameEnd, "application/json"))     t = CorMimeJson;
-    else if (nameMatches(p, nameEnd, "application/*") ||
-             nameMatches(p, nameEnd, "*/*"))                  wildcardJson = true;
-
-    if (t == CorMimeGeoJson)
-    {
-      if (q > qGeoJson) { qGeoJson = q; orderGeoJson = entry; }
-    }
-    else if (t == CorMimeLdJson)
-    {
-      if (q > qLdJson)  { qLdJson  = q; orderLdJson  = entry; }
-    }
-    else if (t == CorMimeJson || wildcardJson)
-    {
-      if (q > qJson)    { qJson    = q; orderJson    = entry; }
-    }
+    for (int ix = 0; (wildcard != 0) && (ix < 3); ix++)
+      acceptWeight(&weightV[ix], wildcard, q, entry);
 
     p = entryEnd;
     if (*p == ',') p++;
     entry++;
   }
 
-  // q == 0 is "not acceptable" — exclude from candidates.
-  if (qJson    == 0) qJson    = -1.0;
-  if (qLdJson  == 0) qLdJson  = -1.0;
-  if (qGeoJson == 0) qGeoJson = -1.0;
+  int best = -1;
 
-  // No acceptable type — TS 104-176 § 6.2.2 mandates HTTP 406. The route layer
-  // makes that decision; we just signal "none acceptable".
-  if (qJson < 0 && qLdJson < 0 && qGeoJson < 0)
-    return CorMimeNone;
-
-  // Pick the highest q. Equal q → smallest first-appearance order wins.
-  // Initialise with json as the spec-default to bias ties towards it
-  // when nothing was sent (which extractQ would have given q=1.0).
-  CorMimeType best  = CorMimeJson;
-  double     bestQ = qJson;
-  int        bestO = orderJson;
-
-  if (qLdJson > bestQ || (qLdJson == bestQ && qLdJson >= 0 && (bestO < 0 || orderLdJson < bestO)))
+  for (int ix = 0; ix < 3; ix++)
   {
-    best = CorMimeLdJson; bestQ = qLdJson; bestO = orderLdJson;
-  }
-  if (qGeoJson > bestQ || (qGeoJson == bestQ && qGeoJson >= 0 && (bestO < 0 || orderGeoJson < bestO)))
-  {
-    best = CorMimeGeoJson;
+    if (weightV[ix].q == 0)
+      continue;            // not in the header, or excluded by it
+
+    if ((best == -1) || (weightV[ix].q > weightV[best].q) || ((weightV[ix].q == weightV[best].q) && (weightV[ix].entry < weightV[best].entry)))
+      best = ix;
   }
 
-  return best;
+  return (best == -1)? CorMimeNone : typeV[best];
 }
