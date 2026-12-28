@@ -146,6 +146,23 @@ static void evictExpired(uint64_t now)
 //
 int corRestClientPoolInit(int maxIdlePerHost, int idleTimeoutSec)
 {
+  if (poolInited == true)                 // again: with the new limits, and no connections from before
+  {
+    for (int bucket = 0; bucket < CORR_POOL_BUCKETS; bucket++)
+    {
+      while (pool.buckets[bucket].head != NULL)
+      {
+        CorRestClientConn* c = pool.buckets[bucket].head;
+
+        pool.buckets[bucket].head = c->next;
+        corRestClientConnFree(c);
+      }
+    }
+
+    pthread_mutex_destroy(&pool.mutex);
+    poolInited = false;
+  }
+
   memset(&pool, 0, sizeof(pool));
 
   pool.maxIdlePerHost = maxIdlePerHost;
