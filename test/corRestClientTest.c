@@ -220,22 +220,55 @@ COR_TEST(headersMany)
 
 
 //
-// A line break in a header would be another header - or another request
+// A control character in the URL or a header (a line break would be another header - or another request): not sent
 //
-COR_TEST(headerWithLineBreak)
+COR_TEST(controlCharacters)
 {
   static const PeerAnswer answers[] = { { OK("0\r\n\r\n") } };
-  static const char*      badV[]    = { "a\r\nX-Other: b", "a\nb", "a\r" };
+  char                    bad[4]    = "a?b";
 
   port = peerStart(answers, 1);
-  for (int ix = 0; ix < 6; ix++)
+  for (int c = 1; c < 0x80; c = (c == 0x1f)? 0x7f : c + 1)
   {
-    corRestClientRequestInit(&req, CorVerbGet, urlOf("/"), NULL);
-    corRestClientRequestHeader(&req, (ix < 3)? "X-One" : badV[ix - 3], (ix < 3)? badV[ix] : "v");
-    COR_CHECK_INT(corRestClientSend(&req, &resp), CORR_ERR_SEND);
-    COR_CHECK_INT(resp.statusCode, 0);
+    for (int where = 0; where < 3; where++)                                       // a header's value, its name, the URL
+    {
+      char url[20] = "/x";
+
+      bad[1] = (char) c;
+      if (where == 2)
+        strcat(url, bad);
+      corRestClientRequestInit(&req, CorVerbGet, urlOf(url), NULL);
+      if (where < 2)
+        corRestClientRequestHeader(&req, (where == 0)? "X-One" : bad, (where == 0)? bad : "v");
+
+      int r = corRestClientSend(&req, &resp);
+
+      if ((where == 0) && (c == '\t'))                                            // RFC 9110 § 5.5: a tab is of a value
+        COR_CHECK_INT(r, 0);
+      else
+      {
+        COR_CHECK_INT(r, (where == 2)? CORR_ERR_URL : CORR_ERR_HEADER);
+        COR_CHECK_INT(resp.error, r);
+        COR_CHECK_INT(resp.statusCode, 0);
+        COR_CHECK(resp.errorDetail[0] != 0);
+        for (const char* p = resp.errorDetail; *p != 0; p++)                      // nor in the log
+          COR_CHECK((unsigned char) *p >= 0x20);
+      }
+      corRestClientResponseCleanup(&resp);
+      corRestClientRequestCleanup(&req);
+    }
   }
-  COR_CHECK_INT(peerRequests(), 0);
+
+  const char* agent = corRestClientUserAgent;
+
+  corRestClientUserAgent = "a\r\nX-Other: b";
+  corRestClientRequestInit(&req, CorVerbGet, urlOf("/"), NULL);
+  COR_CHECK_INT(corRestClientSend(&req, &resp), CORR_ERR_HEADER);
+  COR_CHECK_STR(resp.errorDetail, "A control character in the header 'User-Agent'");
+  corRestClientUserAgent = agent;
+
+  COR_CHECK_INT(peerRequests(), 1);
+  COR_CHECK(strstr(peerRequest(0), "X-One: a\tb\r\n") != NULL);
   end();
 }
 

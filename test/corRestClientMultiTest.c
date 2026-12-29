@@ -210,14 +210,26 @@ COR_TEST(bad)
 
 
 
-COR_TEST(headerWithLineBreak)
+COR_TEST(controlCharacters)
 {
-  static CorRestKeyValue headerV[1] = { { "X-One", "1\r\nX-Two: 2" } };
+  static const PeerAnswer answers[]  = { { OK("0\r\n\r\n"), PeerNext, "/" } };
+  static CorRestKeyValue  headerV[4] = { { "X-One", "1\r\nX-Two: 2" }, { "X-One", "1\x01" }, { "X\x7f", "1" }, { "X-One", "a\tb" } };
+  char                    url[60];
+  char                    badUrl[70];
 
-  begin(1);
-  corRestClientMultiAdd(multiP, CorVerbGet, "http://127.0.0.1:1/", headerV, 1, NULL, 0, NULL, NULL);
-  COR_CHECK_INT(corRestClientMultiPerform(multiP, 300), 1);
-  check(0, CORR_ERR_SEND);
+  port = peerStart(answers, 1);
+  begin(6);
+  snprintf(url, sizeof(url), "http://127.0.0.1:%d/", port);
+  for (int ix = 0; ix < 4; ix++)
+    corRestClientMultiAdd(multiP, CorVerbGet, url, &headerV[ix], 1, NULL, 0, NULL, NULL);
+  snprintf(badUrl, sizeof(badUrl), "%sa\r\nb", url);
+  corRestClientMultiAdd(multiP, CorVerbGet, badUrl, NULL, 0, NULL, 0, NULL, NULL);
+  COR_CHECK_INT(corRestClientMultiPerform(multiP, 3000), 5);
+  for (int ix = 0; ix < 3; ix++)
+    check(ix, CORR_ERR_HEADER);
+  check(3, 0);
+  check(4, CORR_ERR_URL);
+  COR_CHECK_INT(peerRequests(), 1);
   end();
 }
 
