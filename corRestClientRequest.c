@@ -12,7 +12,7 @@
 #include <stdbool.h>                                   // bool
 #include <stdio.h>                                     // snprintf
 #include <stdlib.h>                                    // malloc
-#include <string.h>                                    // memcpy, strchr, strcspn, strlen, strpbrk
+#include <string.h>                                    // memcpy, strchr, strcmp, strcspn, strlen
 
 #include "corRest/corRestClient.h"                     // CorRestClientRequest
 #if COR_WITH_CLIENT_PROXY
@@ -35,13 +35,33 @@ static inline char* put(char* to, const char* s, size_t len)
 
 // -----------------------------------------------------------------------------
 //
+// controlAt - where the first control character is, -1: there is none; a tab is one unless tabOk
+//
+static int controlAt(const char* s, size_t len, bool tabOk)
+{
+  for (size_t ix = 0; ix < len; ix++)
+  {
+    unsigned char c = (unsigned char) s[ix];
+
+    if (((c < 0x20) && ((c != '\t') || (tabOk == false))) || (c == 0x7f))
+      return (int) ix;
+  }
+
+  return -1;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // corRestClientRequestRender - the request, header and body, in a malloc'd buffer (*bufP); its length
 //
 // The path is sent without its fragment (RFC 9110 § 7.1), and with a "/" before a query that has no path. The Host
 // header has the port unless it is the scheme's own, and an IPv6 address in brackets.
 //
-// < 0: none was made, and why (CORR_ERR_*, and a text in 'why'). A line break in a header is refused: what follows it
-// would be a header of its own, or another request.
+// < 0: none was made, and why (CORR_ERR_*, and a text in 'why'). A control character in a header is refused
+// (RFC 9110 § 5.5): what follows a line break would be a header of its own, or another request. The URL has none
+// (corRestClientUrlParse).
 //
 int corRestClientRequestRender(CorRestClientRequest* req, const char* body, int bodyLen, char** bufP, char* why, int whyLen)
 {
@@ -84,18 +104,27 @@ int corRestClientRequestRender(CorRestClientRequest* req, const char* body, int 
   //
   size_t size = 128 + verbLen + pathLen + 2 * (size_t) hostLen + agentLen + authLen + numberLen + (size_t) bodyLen;
 
+  if (controlAt(corRestClientUserAgent, agentLen, true) >= 0)
+  {
+    snprintf(why, whyLen, "A control character in the header 'User-Agent'");
+    return CORR_ERR_HEADER;
+  }
+
   for (int ix = 0; ix < req->headerCount; ix++)
   {
-    const char* key   = req->headerV[ix].key;
-    const char* value = (req->headerV[ix].value != NULL)? req->headerV[ix].value : "";
+    const char* key      = req->headerV[ix].key;
+    const char* value    = (req->headerV[ix].value != NULL)? req->headerV[ix].value : "";
+    size_t      keyLen   = strlen(key);
+    size_t      valueLen = strlen(value);
+    int         bad      = controlAt(key, keyLen, false);
 
-    if ((strpbrk(key, "\r\n") != NULL) || (strpbrk(value, "\r\n") != NULL))
+    if ((bad >= 0) || (controlAt(value, valueLen, true) >= 0))
     {
-      snprintf(why, whyLen, "A line break in the header '%.*s'", (int) strcspn(key, "\r\n"), key);
-      return CORR_ERR_SEND;
+      snprintf(why, whyLen, "A control character in the header '%.*s'", (bad >= 0)? bad : (int) keyLen, key);
+      return CORR_ERR_HEADER;
     }
 
-    size += strlen(key) + strlen(value) + 4;
+    size += keyLen + valueLen + 4;
   }
 
   char* buf = (size <= INT_MAX)? (char*) malloc(size) : NULL;

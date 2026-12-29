@@ -41,6 +41,7 @@
 #define CORR_ERR_TOO_MANY_REDIR -9
 #define CORR_ERR_CLOSED         -10
 #define CORR_ERR_TOO_LARGE      -11   // the response body passed the multi engine's cap (corRestClientMultiMaxResponse)
+#define CORR_ERR_HEADER         -12   // a control character in a header's name or value: nothing was sent
 
 
 
