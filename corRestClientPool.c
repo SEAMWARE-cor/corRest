@@ -12,12 +12,14 @@
 #include <stdio.h>                               // snprintf
 #include <stdlib.h>                              // calloc, malloc, free
 #include <netdb.h>                               // freeaddrinfo
-#include <string.h>                              // memset, strcmp
+#include <string.h>                              // memset, strcmp, strerror
 #include <stdbool.h>                             // bool, true, false
 #include <unistd.h>                              // close
 #include <time.h>                                // clock_gettime
-#include <errno.h>                               // errno, EAGAIN, EWOULDBLOCK
-#include <sys/socket.h>                          // recv, MSG_PEEK, MSG_DONTWAIT
+#include <errno.h>                               // errno, EAGAIN, EWOULDBLOCK, EMFILE, ENFILE
+#include <sys/socket.h>                          // socket, recv, MSG_PEEK, MSG_DONTWAIT
+
+#include "corLog/corLog.h"                         // COR_E
 
 #include "corRest/corRestClient.h"                 // CorRestClientConn, CorRestClientPool
 
@@ -104,9 +106,9 @@ static bool connMatch(CorRestClientConn* conn, const char* host, unsigned short 
 //
 // evictExpired - close every idle connection of the pool, in any bucket, unused for longer than the idle timeout
 //
-// Called on every get, under the pool mutex: a host never contacted again has its idle connections closed too
-// (a bucket swept only when its own host is asked for kept them - and, once the peer had closed them, their
-// sockets in CLOSE_WAIT - for good). A few connections per host: the walk is short.
+// Called on every get and by corRestClientPoolSweep, under the pool mutex: a host never contacted again has its idle
+// connections closed too (a bucket swept only when its own host is asked for kept them - and, once the peer had
+// closed them, their sockets in CLOSE_WAIT - for good).
 //
 static void evictExpired(uint64_t now)
 {
@@ -212,46 +214,119 @@ CorRestClientConn* corRestClientPoolGet(const char* host, unsigned short port, b
   if (!poolInited)
     return NULL;
 
-  int      bucket = bucketHash(host, port, tls);
-  uint64_t now    = nowMs();
+  int bucket = bucketHash(host, port, tls);
 
-  pthread_mutex_lock(&pool.mutex);
-
-  evictExpired(now);
-
-  CorRestClientConn** pp = &pool.buckets[bucket].head;
-
-  while (*pp != NULL)
+  while (true)
   {
-    CorRestClientConn* c = *pp;
+    CorRestClientConn*   c;
+    CorRestClientConn**  pp = &pool.buckets[bucket].head;
 
-    if (connMatch(c, host, port, tls))
+    pthread_mutex_lock(&pool.mutex);
+    evictExpired(nowMs());
+
+    while ((*pp != NULL) && (connMatch(*pp, host, port, tls) == false))
+      pp = &(*pp)->next;
+
+    c = *pp;
+    if (c != NULL)
     {
-      *pp = c->next;
+      *pp     = c->next;
       c->next = NULL;
       pool.buckets[bucket].count--;
       pool.totalIdle--;
-
-      pthread_mutex_unlock(&pool.mutex);
-
-      // Drop the connection on the floor if the peer already closed it —
-      // returning it would make the caller wait the full requestTimeout
-      // for a response that's never coming.
-      if (!connIsAlive(c->fd))
-      {
-        corRestClientConnFree(c);
-        return NULL;
-      }
-
-      return c;
     }
+    pthread_mutex_unlock(&pool.mutex);
 
-    pp = &c->next;
+    //
+    // One that the peer has closed is no use: the caller would wait the full requestTimeout for a response that is
+    // never coming. It is closed here too, and the next one is looked at.
+    //
+    if ((c == NULL) || (connIsAlive(c->fd) == true))
+      return c;
+
+    corRestClientConnFree(c);
   }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestClientPoolSweep - the connections idle for too long are closed, with nobody asking for one
+//
+void corRestClientPoolSweep(void)
+{
+  if (!poolInited)
+    return;
+
+  pthread_mutex_lock(&pool.mutex);
+  evictExpired(nowMs());
+  pthread_mutex_unlock(&pool.mutex);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// idleClose - every idle connection closed: how many
+//
+static int idleClose(void)
+{
+  int closed = 0;
+
+  if (!poolInited)
+    return 0;
+
+  pthread_mutex_lock(&pool.mutex);
+
+  for (int bucket = 0; bucket < CORR_POOL_BUCKETS; bucket++)
+  {
+    while (pool.buckets[bucket].head != NULL)
+    {
+      CorRestClientConn* c = pool.buckets[bucket].head;
+
+      pool.buckets[bucket].head = c->next;
+      corRestClientConnFree(c);
+      ++closed;
+    }
+    pool.buckets[bucket].count = 0;
+  }
+  pool.totalIdle = 0;
 
   pthread_mutex_unlock(&pool.mutex);
 
-  return NULL;
+  return closed;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestClientSocket - a TCP socket, -1: none (errno)
+//
+// No descriptor left: the idle connections have some, and are closed for it. Said in the log, once a minute at most.
+//
+int corRestClientSocket(int family)
+{
+  static pthread_mutex_t saidMutex = PTHREAD_MUTEX_INITIALIZER;
+  static uint64_t        saidAt    = 0;
+  int                    fd        = socket(family, SOCK_STREAM, 0);
+
+  if ((fd >= 0) || ((errno != EMFILE) && (errno != ENFILE)))
+    return fd;
+
+  int err    = errno;
+  int closed = idleClose();
+
+  pthread_mutex_lock(&saidMutex);
+  if ((saidAt == 0) || (nowMs() - saidAt > 60000))
+  {
+    COR_E("HTTP client: %s - %d idle connections closed. The limit on open files (ulimit -n) is too low", strerror(err), closed);
+    saidAt = nowMs();
+  }
+  pthread_mutex_unlock(&saidMutex);
+
+  return socket(family, SOCK_STREAM, 0);
 }
 
 

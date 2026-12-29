@@ -17,6 +17,10 @@
 
 #include "../corRestClientPool.c"
 
+#if defined(__linux__)
+#include "mocks.h"                                // socketMock
+#endif
+
 
 
 static int farV[16];                                                              // the other ends
@@ -162,3 +166,101 @@ COR_TEST(expired)
   corRestClientConnFree(newP);
   corRestClientConnFree(NULL);
 }
+
+
+
+//
+// Several, some of them closed by the peer: the first that is not closed is given out, and the closed ones are gone
+//
+COR_TEST(closedOnesSkipped)
+{
+  corRestClientPoolInit(4, 30);
+
+  CorRestClientConn* goodP = connNew("a", 80, false);
+
+  corRestClientPoolPut(goodP);                                                    // the last to be looked at
+  corRestClientPoolPut(connNew("a", 80, false));
+  corRestClientPoolPut(connNew("b", 80, false));
+  corRestClientPoolPut(connNew("a", 80, false));
+  close(farV[1]);
+  close(farV[3]);
+
+  COR_CHECK(corRestClientPoolGet("a", 80, false) == goodP);
+  COR_CHECK_INT(pool.totalIdle, 1);                                               // b's
+  corRestClientConnFree(goodP);
+}
+
+
+
+COR_TEST(sweep)
+{
+  corRestClientPoolSweep();                                                       // no pool yet: nothing
+  corRestClientPoolInit(4, 30);
+
+  CorRestClientConn* oldP = connNew("a", 80, false);
+
+  corRestClientPoolPut(oldP);
+  corRestClientPoolPut(connNew("a", 80, false));
+  corRestClientPoolSweep();
+  COR_CHECK_INT(pool.totalIdle, 2);
+
+  oldP->lastUsed -= 30001;
+  corRestClientPoolSweep();
+  COR_CHECK_INT(pool.totalIdle, 1);
+  COR_CHECK(open_(0) == false);
+  COR_CHECK(open_(1));
+}
+
+
+
+#if defined(__linux__)
+static int refusals;                                                              // so many times there is none
+static int refusedWith;
+
+static int noSocket(int family, int type, int protocol)
+{
+  if (refusals == 0)
+    return __real_socket(family, type, protocol);
+
+  --refusals;
+  errno = refusedWith;
+  return -1;
+}
+
+//
+// No descriptor left: the idle connections' are taken
+//
+COR_TEST(outOfDescriptors)
+{
+  socketMock = noSocket;
+
+  refusals    = 1;                                                                // no pool yet
+  refusedWith = EMFILE;
+  int fd      = corRestClientSocket(AF_INET);
+  COR_CHECK(fd >= 0);
+  close(fd);
+
+  corRestClientPoolInit(4, 30);
+  corRestClientPoolPut(connNew("a", 80, false));
+  corRestClientPoolPut(connNew("b", 80, false));
+
+  refusals    = 1;                                                                // another error: they stay
+  refusedWith = EAFNOSUPPORT;
+  COR_CHECK_INT(corRestClientSocket(AF_INET), -1);
+  COR_CHECK_INT(errno, EAFNOSUPPORT);
+  COR_CHECK_INT(pool.totalIdle, 2);
+
+  refusals    = 1;
+  refusedWith = EMFILE;
+  fd          = corRestClientSocket(AF_INET);
+  COR_CHECK(fd >= 0);
+  close(fd);
+  COR_CHECK_INT(pool.totalIdle, 0);
+  COR_CHECK(open_(0) == false);
+  COR_CHECK(open_(1) == false);
+
+  refusals    = 2;                                                                // none after that either
+  refusedWith = ENFILE;
+  COR_CHECK_INT(corRestClientSocket(AF_INET), -1);
+}
+#endif

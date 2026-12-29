@@ -12,6 +12,7 @@
 #include <stdint.h>                              // uint64_t, uintptr_t
 #include <unistd.h>                              // read, close
 #include <errno.h>                               // errno, EINTR
+#include <time.h>                                // time
 #include <pthread.h>                             // pthread_*
 #include <poll.h>                                // POLLIN
 
@@ -370,6 +371,7 @@ static void* loopThread(void* arg)
 {
   AsyncLoop*          lP = (AsyncLoop*) arg;
   struct epoll_event  evV[64];
+  time_t              sweptAt = 0;
 
   corRestCoLoopInit(lP->epollFd);
 
@@ -401,6 +403,12 @@ static void* loopThread(void* arg)
     }
 
     corCoLoopExpire();
+
+    if ((lP == loopV) && (time(NULL) != sweptAt))        // one of the threads, once a second
+    {
+      sweptAt = time(NULL);
+      corRestClientPoolSweep();
+    }
 
     pthread_mutex_lock(&lP->mutex);
     bool done = (lP->stopping == true) && (lP->outstanding == 0);

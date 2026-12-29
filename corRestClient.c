@@ -337,7 +337,7 @@ static int tcpConnect(const char* host, unsigned short port, int timeoutMs)
 
   for (rp = res; rp != NULL; rp = rp->ai_next)
   {
-    fd = socket(rp->ai_family, SOCK_STREAM, 0);
+    fd = corRestClientSocket(rp->ai_family);
     if (fd < 0)
       continue;
 

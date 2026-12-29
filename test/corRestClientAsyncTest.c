@@ -8,6 +8,7 @@
 //
 // The asynchronous sender: threads of its own, and as a coroutine of an event loop (local)
 //
+#include <dirent.h>                               // opendir, readdir
 #include <errno.h>                                // errno, EBADF
 #include <poll.h>                                 // POLLIN
 #include <pthread.h>                              // pthread_create, pthread_join
@@ -98,6 +99,49 @@ COR_TEST(arguments)
   corRestClientAsyncStop();
   COR_CHECK(corRestClientAsyncOn() == false);
 }
+
+
+
+#if defined(__linux__)
+static int descriptors(void)
+{
+  int            n    = 0;
+  DIR*           dirP = opendir("/proc/self/fd");
+  struct dirent* eP;
+
+  while ((eP = readdir(dirP)) != NULL)
+    n += (eP->d_name[0] != '.');
+  closedir(dirP);
+  return n;
+}
+
+//
+// The connections of a burst, idle for longer than the pool's time: closed, though no more is sent
+//
+COR_TEST(idleOnesClosed)
+{
+  port = peerStart(slowV, 2);
+  corRestClientInit(20, 1, NULL);
+  COR_CHECK_INT(corRestClientAsyncInit(2, 10, 20), 0);
+
+  int before = descriptors();
+
+  for (int ix = 0; ix < 10; ix++)
+    COR_CHECK_INT(send_("/slow", NULL, NULL), 0);
+
+  for (int ix = 0; (ix < 500) && (__atomic_load_n(&ok, __ATOMIC_RELAXED) < 10); ix++)
+    usleep(10000);
+  COR_CHECK_INT(ok, 10);
+  COR_CHECK(descriptors() > before);
+
+  for (int ix = 0; (ix < 1000) && (descriptors() > before); ix++)
+    usleep(10000);
+  COR_CHECK_INT(descriptors(), before);
+
+  corRestClientAsyncStop();
+  end();
+}
+#endif
 
 
 

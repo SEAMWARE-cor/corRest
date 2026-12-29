@@ -289,6 +289,8 @@ extern void                     corRestClientMultiMaxResponse(CorRestClientMulti
 extern int                corRestClientPoolInit(int maxIdlePerHost, int idleTimeoutSec);
 extern CorRestClientConn*  corRestClientPoolGet(const char* host, unsigned short port, bool tls);
 extern void               corRestClientPoolPut(CorRestClientConn* conn);
+extern void               corRestClientPoolSweep(void);          // closes those idle for too long
+extern int                corRestClientSocket(int family);       // a TCP socket; no descriptor left: the idle connections are closed for it
 
 
 

@@ -310,7 +310,7 @@ static int startConnect(CorrMultiEntry* entry)
 
   for (rp = res; rp != NULL; rp = rp->ai_next)
   {
-    fd = socket(rp->ai_family, SOCK_STREAM, 0);
+    fd = corRestClientSocket(rp->ai_family);
     if (fd < 0)
       continue;
 
@@ -381,7 +381,7 @@ static int connectNextAddress(CorRestClientConn* conn)
     struct addrinfo* rp = conn->aiNext;
     conn->aiNext = rp->ai_next;
 
-    int fd = socket(rp->ai_family, SOCK_STREAM, 0);
+    int fd = corRestClientSocket(rp->ai_family);
     if (fd < 0)
       continue;
 
