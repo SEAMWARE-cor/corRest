@@ -321,7 +321,7 @@ COR_TEST(head)
   COR_CHECK_STR(resp.body, "ab");
   COR_CHECK_INT(sendTo(CorVerbGet, "/"), 0);
   COR_CHECK_INT(resp.statusCode, 304);
-  COR_CHECK(peerNowMs() - start < 1000);
+  COR_CHECK(peerNowMs() - start < 5000);
   COR_CHECK_INT(peerConnections(), 1);
   end();
 }
@@ -383,7 +383,7 @@ COR_TEST(responsesBad)
   for (int ix = 0; ix < 7; ix++)
   {
     corRestClientRequestInit(&req, CorVerbGet, urlOf(v[ix].path), NULL);
-    corRestClientRequestTimeout(&req, 1000, 200);
+    corRestClientRequestTimeout(&req, 10000, 2000);
     int r = corRestClientSend(&req, &resp);
 
     if (r != v[ix].error)

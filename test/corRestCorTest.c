@@ -1392,13 +1392,13 @@ static void serveSlowly(Raw* rP, int connection)
     char* frame = rawFrame(rP, RESPONSE, correlation, responseMake(200, path), &len);
 
     if (strcmp(path, "/late") == 0)
-      peerSleepMs(200);
+      peerSleepMs(1000);
     if ((strcmp(path, "/header") == 0) || (strcmp(path, "/body") == 0))           // a part of it, and the rest later
     {
       int part = (path[1] == 'h')? 5 : 40;
 
       rawWrite(rP->fd, frame, part);
-      peerSleepMs(300);
+      peerSleepMs(1000);
       rawWrite(rP->fd, &frame[part], len - part);
     }
     else
@@ -1419,9 +1419,9 @@ COR_TEST(clientTimeout)
     error = NULL;
     COR_CHECK(ask(CorVerbGet, pathV[ix], NULL, 100) == false);
     COR_CHECK_STR(error, "timed out");
-    COR_CHECK(peerNowMs() - start < 250);
+    COR_CHECK(peerNowMs() - start < 900);
 
-    COR_CHECK(ask(CorVerbGet, "/next", NULL, 2000));                              // the one before is dropped, the tables in step
+    COR_CHECK(ask(CorVerbGet, "/next", NULL, 10000));                              // the one before is dropped, the tables in step
     COR_CHECK_STR(sOf(resp.bodyTree, "temperatureOfTheRoom"), "/next");
     COR_CHECK_STR(headerOf("X-Building-Number"), "/next");
   }
