@@ -20,7 +20,7 @@
 #include <openssl/err.h>                          // ERR_peek_error
 #include <openssl/evp.h>                          // EVP_*
 #include <openssl/hmac.h>                         // HMAC
-#include <openssl/rsa.h>                          // EVP_RSA_gen
+#include <openssl/rsa.h>                          // EVP_PKEY_CTX_set_rsa_keygen_bits
 
 #include "corAlloc/corAllocBufferInit.h"          // corAllocBufferInit
 #include "corAlloc/corAllocBufferReset.h"         // corAllocBufferReset
@@ -113,12 +113,28 @@ static bool load(const char* text)                                              
   return ok;
 }
 
+//
+// rsaMake - an RSA key: of three primes, found several times faster than two longer ones
+//
+static EVP_PKEY* rsaMake(int bits)
+{
+  EVP_PKEY_CTX* ctxP = EVP_PKEY_CTX_new_from_name(NULL, "RSA", NULL);
+  EVP_PKEY*     keyP = NULL;
+
+  EVP_PKEY_keygen_init(ctxP);
+  EVP_PKEY_CTX_set_rsa_keygen_bits(ctxP, bits);
+  EVP_PKEY_CTX_set_rsa_keygen_primes(ctxP, 3);
+  EVP_PKEY_generate(ctxP, &keyP);
+  EVP_PKEY_CTX_free(ctxP);
+  return keyP;
+}
+
 static void keysLoad(const char* rsaExtra, const char* ecExtra)
 {
   char* text = (char*) malloc(4000);
 
   if (rsaP == NULL)
-    rsaP = EVP_RSA_gen(2048);
+    rsaP = rsaMake(2048);
   if (ecP == NULL)
     ecP = EVP_EC_gen("P-256");
 
@@ -226,7 +242,7 @@ COR_TEST(signatures)
   COR_CHECK_INT(check(rsaP, "{\"alg\":\"RS256\",\"kid\":\"x\"}", "{}"), CorRestJwtUnknownKey);
   COR_CHECK_INT(check(rsaP, "{\"alg\":\"RS256\",\"kid\":\"e\"}", "{}"), CorRestJwtBadAlg);
 
-  EVP_PKEY* otherP = EVP_RSA_gen(2048);
+  EVP_PKEY* otherP = rsaMake(2048);
   EVP_PKEY* otherE = EVP_EC_gen("P-256");
 
   COR_CHECK_INT(check(otherP, RS, "{}"), CorRestJwtBadSignature);
@@ -415,7 +431,7 @@ COR_TEST(jwkSets)
   //
   // Not for signatures, and an RSA key that is too short
   //
-  EVP_PKEY* shortP = EVP_RSA_gen(1024);
+  EVP_PKEY* shortP = rsaMake(1024);
   char*     j1     = rsaJwk(shortP, "");
   char*     j2     = rsaJwk(shortP, ",\"kid\":\"s\"");
 
