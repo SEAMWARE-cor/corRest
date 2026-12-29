@@ -6,11 +6,8 @@
 // Copyright 2026 Seamware
 // SPDX-License-Identifier: Apache-2.0
 //
-#include <stdlib.h>                     // free
-
-#include "corRest/CorRestVerb.h"          // CorVerbs
 #include "corRest/CorRestService.h"       // CorRestServiceVector
-#include "corRest/corRestBackend.h"       // corRestBackendStop, corRestWorkerPoolStop
+#include "corRest/corRestBackend.h"       // corRestBackendStop, corRestRoutesRelease, corRestWorkerPoolStop
 
 
 
@@ -37,14 +34,6 @@ void corRestStop(void)
 
   corRestBackendStop();
 
-  for (int verb = 0; verb < CorVerbs; verb++)
-  {
-    free(corRestServiceV[verb].serviceV);
-    corRestServiceV[verb].serviceV = NULL;
-    corRestServiceV[verb].services = 0;
-
-    free(corRestListenerServiceV[verb].serviceV);
-    corRestListenerServiceV[verb].serviceV = NULL;
-    corRestListenerServiceV[verb].services = 0;
-  }
+  corRestRoutesRelease(corRestServiceV);
+  corRestRoutesRelease(corRestListenerServiceV);
 }

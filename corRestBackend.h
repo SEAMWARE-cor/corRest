@@ -173,6 +173,12 @@ extern void  corRestUriParamAdd(char* name, char* value);
 
 
 //
+// corRestRoutesRelease - a listener's routes freed: corRestStop, when nothing uses them any more
+//
+extern void  corRestRoutesRelease(CorRestServiceVector* routeV);
+
+
+//
 // corRestBodyPolicyCheck - the two answers that are decided before the body
 //
 // TS 104-176 § 6.2.2: POST/PATCH/PUT to an NGSI-LD route must carry Content-Length (411,

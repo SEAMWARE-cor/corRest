@@ -1607,6 +1607,24 @@ static bool optionsHandler(void)
 
 // -----------------------------------------------------------------------------
 //
+// corRestRoutesRelease -
+//
+void corRestRoutesRelease(CorRestServiceVector* routeV)
+{
+  for (int verb = 0; verb < CorVerbs; verb++)
+  {
+    if (routeV[verb].serviceV != NULL)
+      free(routeV[verb].serviceV);
+
+    routeV[verb].serviceV = NULL;
+    routeV[verb].services = 0;
+  }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // routesBuild - a listener's routes, per verb; HEAD for every GET, OPTIONS for every path
 //
 static int routesBuild(CorRestServiceVector* routeV, CorRestServiceSimplified serviceV[], int services)
@@ -1630,17 +1648,19 @@ static int routesBuild(CorRestServiceVector* routeV, CorRestServiceSimplified se
   counts[CorVerbOptions] += services;
 
   // --- Allocate per-verb arrays ---
+  memset(routeV, 0, CorVerbs * sizeof(CorRestServiceVector));
+
   for (int verb = 0; verb < CorVerbs; verb++)
   {
-    routeV[verb].services = 0;
-    routeV[verb].serviceV = NULL;
-
     if (counts[verb] == 0)
       continue;
 
     routeV[verb].serviceV = (CorRestService*) calloc(counts[verb], sizeof(CorRestService));
     if (routeV[verb].serviceV == NULL)
+    {
+      corRestRoutesRelease(routeV);
       return -1;
+    }
   }
 
   // --- Distribute services into per-verb arrays ---
@@ -1725,6 +1745,7 @@ int corRestPrepare(CorRestServiceSimplified serviceV[], int services, int poolSi
   {
     fprintf(stderr, "corRestInit: async worker pool failed to start\n");
     corRestWorkerPoolStop();                          // joins the workers that did start
+    corRestRoutesRelease(corRestServiceV);
     return -1;
   }
 
@@ -1746,6 +1767,7 @@ int corRestStart(unsigned short port, int poolSize)
   if (corRestBackendStart(port, poolSize, httpsServerKey, httpsServerCert) != 0)
   {
     corRestWorkerPoolStop();                          // nothing was accepted - nothing is queued
+    corRestRoutesRelease(corRestServiceV);
     return -1;
   }
 
@@ -1777,5 +1799,11 @@ int corRestListen(const char* host, unsigned short port, CorRestServiceSimplifie
   if (routesBuild(corRestListenerServiceV, serviceV, services) != 0)
     return -1;
 
-  return corRestBackendListen(host, port);
+  if (corRestBackendListen(host, port) != 0)
+  {
+    corRestRoutesRelease(corRestListenerServiceV);
+    return -1;
+  }
+
+  return 0;
 }
