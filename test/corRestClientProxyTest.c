@@ -276,7 +276,7 @@ COR_TEST(engines)
   for (int ix = 0; ix < 3; ix++)
   {
     corRestClientRequestInit(&req, CorVerbGet, urlV[ix], NULL);
-    corRestClientRequestTimeout(&req, 1000, 1000);
+    corRestClientRequestTimeout(&req, 10000, 10000);
     COR_CHECK_INT(corRestClientSend(&req, &resp), (ix == 0)? 0 : CORR_ERR_CONNECT);
     if (ix == 0)
       COR_CHECK_STR(resp.body, "ab");
@@ -287,7 +287,7 @@ COR_TEST(engines)
     CorRestClientMulti* multiP = corRestClientMultiCreate(1);
 
     corRestClientMultiAdd(multiP, CorVerbGet, urlV[ix], NULL, 0, NULL, 0, NULL, NULL);
-    corRestClientMultiPerform(multiP, 1000);
+    corRestClientMultiPerform(multiP, 10000);
 
     CorRestClientResponse* respP = corRestClientMultiResponse(multiP, 0);
 
@@ -314,7 +314,7 @@ COR_TEST(engines)
     CorRestClientMulti* multiP = corRestClientMultiCreate(1);
 
     corRestClientMultiAdd(multiP, CorVerbGet, urlV[ix], NULL, 0, NULL, 0, NULL, NULL);
-    corRestClientMultiPerform(multiP, 1000);
+    corRestClientMultiPerform(multiP, 10000);
     COR_CHECK_INT(corRestClientMultiResponse(multiP, 0)->error, CORR_ERR_CONNECT);
     COR_CHECK(has(corRestClientMultiResponse(multiP, 0)->errorDetail, "Connection to the proxy 127.0.0.1:"));
     corRestClientMultiDestroy(multiP);

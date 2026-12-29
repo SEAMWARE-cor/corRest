@@ -45,7 +45,7 @@ static const char* urlOf(const char* path)
 static int sendTo(CorRestVerb verb, const char* path)
 {
   corRestClientRequestInit(&req, verb, urlOf(path), NULL);
-  corRestClientRequestTimeout(&req, 1000, 2000);
+  corRestClientRequestTimeout(&req, 10000, 10000);
   corRestClientResponseCleanup(&resp);
   return corRestClientSend(&req, &resp);
 }

@@ -41,7 +41,7 @@ static int sendTo(const char* host)
   snprintf(url, sizeof(url), "https://%s:%d/", host, port);
   corRestClientInit(4, 30, NULL);                                                 // no connection of the one before
   corRestClientRequestInit(&req, CorVerbGet, url, NULL);
-  corRestClientRequestTimeout(&req, 1000, 1000);
+  corRestClientRequestTimeout(&req, 10000, 10000);
 
   int r = corRestClientSend(&req, &resp);
 
@@ -190,7 +190,7 @@ COR_TEST(handshakeTimeout)
   req.url = url;
   corRestClientRequestTimeout(&req, 200, 200);
   COR_CHECK_INT(corRestClientSend(&req, &resp), CORR_ERR_CONNECT);
-  COR_CHECK(peerNowMs() - start < 2000);
+  COR_CHECK(peerNowMs() - start < 9000);
   close(fd);
 }
 

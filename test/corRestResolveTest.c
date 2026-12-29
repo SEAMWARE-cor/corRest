@@ -109,13 +109,13 @@ COR_TEST(waitThread)
 
 #if defined(__linux__)    // mocks
 //
-// Each interruption after the time is over: the wait is, too
+// Interrupted at once: it waits on. Interrupted when the time is over: the wait is, too
 //
 static int polls;
 static int pollInterrupted(struct pollfd* fdV, nfds_t n, int timeoutMs)
 {
-  ++polls;
-  peerSleepMs(15);
+  if (++polls > 1)
+    peerSleepMs(timeoutMs + 5);
   errno = EINTR;
   return -1;
 }
@@ -123,7 +123,7 @@ static int pollInterrupted(struct pollfd* fdV, nfds_t n, int timeoutMs)
 COR_TEST(waitInterrupted)
 {
   pollMock = pollInterrupted;
-  COR_CHECK_INT(corRestWaitFd(0, POLLIN, 20, NULL), 0);
+  COR_CHECK_INT(corRestWaitFd(0, POLLIN, 1000, NULL), 0);
   pollMock = NULL;
   COR_CHECK_INT(polls, 2);
 }

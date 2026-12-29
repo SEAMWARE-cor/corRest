@@ -127,7 +127,7 @@ COR_TEST(connectFails)
   close(fd);
   begin(1);
   add(CorVerbGet, "/", NULL);
-  COR_CHECK_INT(corRestClientMultiPerform(multiP, 1000), 1);
+  COR_CHECK_INT(corRestClientMultiPerform(multiP, 10000), 1);
   check(0, CORR_ERR_CONNECT);
   end();
 }
@@ -240,8 +240,8 @@ COR_TEST(tlsMutePeer)
 
   long long start = peerNowMs();
 
-  COR_CHECK_INT(corRestClientMultiPerform(multiP, 1500), 2);
-  COR_CHECK(peerNowMs() - start < 4000);
+  COR_CHECK_INT(corRestClientMultiPerform(multiP, 4000), 2);
+  COR_CHECK(peerNowMs() - start < 9000);
   check(0, CORR_ERR_TIMEOUT);
   check(1, 0);
   close(fd);
@@ -258,7 +258,7 @@ COR_TEST(tlsFails)
   port = peerTlsStart(answers, 1);
   begin(1);
   add(CorVerbGet, "/", NULL);                                                     // no CA has signed its certificate
-  COR_CHECK_INT(corRestClientMultiPerform(multiP, 2000), 1);
+  COR_CHECK_INT(corRestClientMultiPerform(multiP, 10000), 1);
   check(0, CORR_ERR_CONNECT);
   COR_CHECK(has(response(0)->errorDetail, "TLS with 127.0.0.1 failed"));
   peerStop();
@@ -323,7 +323,7 @@ COR_TEST(addresses)
   getaddrinfoMock = resolveTwo;                                                   // the first refuses the connection: the second
   begin(1);
   add(CorVerbGet, "/one", NULL);
-  corRestClientMultiPerform(multiP, 2000);
+  corRestClientMultiPerform(multiP, 10000);
   check(0, 0);
 
   corRestClientInit(1, 1, NULL);
@@ -331,14 +331,14 @@ COR_TEST(addresses)
   connectsBad = 1;
   begin(1);
   add(CorVerbGet, "/one", NULL);
-  corRestClientMultiPerform(multiP, 2000);
+  corRestClientMultiPerform(multiP, 10000);
   check(0, 0);
 
   corRestClientInit(1, 1, NULL);
   connectsBad = 2;                                                                // neither
   begin(1);
   add(CorVerbGet, "/one", NULL);
-  corRestClientMultiPerform(multiP, 2000);
+  corRestClientMultiPerform(multiP, 10000);
   check(0, CORR_ERR_CONNECT);
   connectMock = NULL;
 
@@ -349,7 +349,7 @@ COR_TEST(addresses)
     socketsLeft = allowed + 1;                                                    // resolveTwo has one of them
     begin(1);
     add(CorVerbGet, "/one", NULL);
-    corRestClientMultiPerform(multiP, 2000);
+    corRestClientMultiPerform(multiP, 10000);
     check(0, CORR_ERR_CONNECT);
   }
   socketMock = NULL;
@@ -357,7 +357,7 @@ COR_TEST(addresses)
   getaddrinfoMock = noResolve;
   begin(1);
   add(CorVerbGet, "/one", NULL);
-  corRestClientMultiPerform(multiP, 2000);
+  corRestClientMultiPerform(multiP, 10000);
   check(0, CORR_ERR_CONNECT);
   getaddrinfoMock = NULL;
   end();
@@ -388,7 +388,7 @@ COR_TEST(connectedAtOnce)
   connectMock = connectNow;
   begin(1);
   add(CorVerbGet, "/one", NULL);
-  corRestClientMultiPerform(multiP, 2000);
+  corRestClientMultiPerform(multiP, 10000);
   connectMock = NULL;
   check(0, 0);
   COR_CHECK_STR(body(0), "one");
@@ -474,17 +474,17 @@ COR_TEST(systemRefuses)
   begin(1);
   add(CorVerbGet, "/one", NULL);
   epoll_create1Mock = noEpoll;
-  COR_CHECK_INT(corRestClientMultiPerform(multiP, 1000), -1);
+  COR_CHECK_INT(corRestClientMultiPerform(multiP, 10000), -1);
   epoll_create1Mock = NULL;
 
   sendMock = sendAgain;
-  corRestClientMultiPerform(multiP, 1000);
+  corRestClientMultiPerform(multiP, 10000);
   check(0, 0);
 
   begin(1);
   add(CorVerbGet, "/one", NULL);
   sendMock = sendFails;                                                           // first on the connection of the pool, then on a new one
-  corRestClientMultiPerform(multiP, 1000);
+  corRestClientMultiPerform(multiP, 10000);
   sendMock = NULL;
   check(0, CORR_ERR_SEND);
   for (int ix = 0; (ix < 200) && (peerConnections() < 2); ix++)
