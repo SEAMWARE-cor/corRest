@@ -427,6 +427,16 @@ static void waitFor(volatile int* p, int value)
   COR_CHECK_INT(__atomic_load_n(p, __ATOMIC_RELAXED), value);
 }
 
+//
+// userDatasGone - each request's user data is freed: that is the last of a request, after its response and 'finished'
+//
+static void userDatasGone(void)
+{
+  for (int ms = 0; (ms < 5000) && (userDatas != 0); ms++)
+    usleep(1000);
+  COR_CHECK_INT(userDatas, 0);
+}
+
 
 
 COR_TEST(requests)
@@ -476,7 +486,7 @@ COR_TEST(requests)
   COR_CHECK_STR(sOf(corTreeLookup(respP, "headers"), "X-Floor"), "none");
 
   waitFor(&finished, 7);
-  COR_CHECK_INT(userDatas, 0);
+  userDatasGone();
   rawClose(&r);
   kaEnd();
 }
@@ -729,7 +739,7 @@ COR_TEST(clientLeaves)
   COR_CHECK(headerSeen);
   for (int ix = 0; ix < 200; ix++)
     free(v[ix]);
-  COR_CHECK_INT(userDatas, 0);
+  userDatasGone();
   stillServes();
   kaEnd();
 }
@@ -825,7 +835,7 @@ COR_TEST(dedicated)
   rawSend(&r, REQUEST, 2, requestMake("GET", "/busy/50", NULL));
   rawClose(&r);
   waitFor(&finished, 12);
-  COR_CHECK_INT(userDatas, 0);
+  userDatasGone();
   kaEnd();
 }
 
@@ -845,7 +855,7 @@ COR_TEST(dedicatedNoThread)
   COR_CHECK_INT(iOf(rawAsk(&r, 3, "GET", "/path/a", NULL), "status"), 200);
   rawClose(&r);
   waitFor(&finished, 3);
-  COR_CHECK_INT(userDatas, 0);
+  userDatasGone();
   kaEnd();
 }
 #endif  // mocks
@@ -972,7 +982,7 @@ COR_TEST(outOfMemory)
       break;
   }
   COR_CHECK((allowed > 5) && (allowed < 400));
-  COR_CHECK_INT(userDatas, 0);
+  userDatasGone();
   stillServes();
   kaEnd();
 }
