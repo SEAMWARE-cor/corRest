@@ -18,6 +18,15 @@
 #include <sys/epoll.h>                            // epoll_create1
 #include <unistd.h>                               // close
 
+#if defined(__has_include)
+#if __has_include(<valgrind/valgrind.h>)
+#include <valgrind/valgrind.h>                     // RUNNING_ON_VALGRIND
+#endif
+#endif
+#ifndef RUNNING_ON_VALGRIND
+#define RUNNING_ON_VALGRIND  0
+#endif
+
 #include "corBase/corCo.h"                        // corCoCreate, corCoResume
 #include "corBase/corCoLoop.h"                    // corCoLoopCancel
 #include "corBase/corLinux.h"                     // MSG_NOSIGNAL
@@ -195,7 +204,10 @@ COR_TEST(bad)
   add(CorVerbGet, "/line",     NULL);
   add(CorVerbGet, "/",         NULL);
   strcpy(urlV[7], "ftp://a/");
-  COR_CHECK_INT(corRestClientMultiPerform(multiP, 300), 8);
+  // Under valgrind even the "fast" exchanges take well over 300 ms, so they would time out like /mute
+  // does; the wall-budget is widened so only /mute (which never answers) hits the timeout.  The /mute
+  // timeout is what sets the duration, so the run takes that long under valgrind - that is expected.
+  COR_CHECK_INT(corRestClientMultiPerform(multiP, RUNNING_ON_VALGRIND? 5000 : 300), 8);
 
   check(0, CORR_ERR_PARSE);
   check(1, CORR_ERR_CLOSED);
