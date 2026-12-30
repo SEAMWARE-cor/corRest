@@ -1959,7 +1959,7 @@ static void coOtherPeer(void)
   for (int ix = 0; ix < 7; ix++)
   {
     snprintf(u[ix], sizeof(u[ix]), "cor://127.0.0.1:%d", port);
-    snprintf(url, sizeof(url), "%s", u[ix]);
+    snprintf(url, sizeof(url), "cor://127.0.0.1:%d", port);
   }
 
   memset(coV, 0, sizeof(coV));
