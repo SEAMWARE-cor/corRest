@@ -9,11 +9,11 @@
 // HTTP response parsing for the client.
 //
 
-#define _GNU_SOURCE                              // strcasestr
-#include <stdlib.h>                              // strtol, malloc, free, atoi
-#include <string.h>                              // memchr, memcpy, memmove, strlen, strncmp, strncasecmp, strcasestr
-#include <strings.h>                             // strcasestr
+#include <limits.h>                              // INT_MAX
 #include <stdbool.h>                             // bool, true, false
+#include <stdlib.h>                              // malloc, free
+#include <string.h>                              // memchr, memcpy, memmove, strncmp
+#include <strings.h>                             // strncasecmp
 
 #include "corRest/corRestClient.h"                 // CorRestClientConn, CorRestClientResponse
 #include "corAlloc/CorAlloc.h"                   // CorAlloc
@@ -23,244 +23,342 @@
 
 // -----------------------------------------------------------------------------
 //
-// findCRLF - Find CRLF or LF in buffer, return pointer past it
+// ResponseScan - where the parts of a response are, in the connection's buffer
 //
-static inline char* findCRLF(char* buf, int len, int* lineLen)
+typedef struct ResponseScan
 {
-  char* p   = buf;
-  char* end = buf + len;
+  int   start;       // the status line: of the final response, after any interim (1xx) ones
+  int   headers;     // the first header line
+  int   body;        // what follows the header
+  int   end;         // what follows the response
+  int   statusCode;
+  int   bodyLen;     // without the chunk framing. -1: the response has no body (which is not one of 0 bytes)
+  bool  chunked;
+  bool  keepAlive;
+} ResponseScan;
 
-  while (p < end)
-  {
-    if (*p == '\n')
-    {
-      if (p > buf && p[-1] == '\r')
-        *lineLen = (int)(p - buf - 1);
-      else
-        *lineLen = (int)(p - buf);
-      return p + 1;
-    }
-    p++;
-  }
 
-  return NULL;
+
+// -----------------------------------------------------------------------------
+//
+// lineEnd - the line that starts at 'from': its length without CRLF (or LF) in *lineLenP, the offset of the next line returned
+//
+// -1: the end of the line is not in the buffer.
+//
+static inline int lineEnd(const char* buf, int len, int from, int* lineLenP)
+{
+  const char* p = (from < len)? (const char*) memchr(&buf[from], '\n', len - from) : NULL;
+
+  *lineLenP = 0;
+  if (p == NULL)
+    return -1;
+
+  int next = (int) (p - buf) + 1;
+
+  *lineLenP = next - from - 1;
+  if ((*lineLenP > 0) && (p[-1] == '\r'))
+    --(*lineLenP);
+
+  return next;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// scanHeaderValue - extract Content-Length / Transfer-Encoding from a header
-//                   line WITHOUT modifying the buffer
+// lengthAdd - the value of a Content-Length: digits, and nothing over what an int holds. false: malformed
 //
-static void scanHeaderValue(char* line, int lineLen,
-                            int* contentLengthP, bool* chunkedP, bool* keepAliveP)
+// The same number several times - in one header ("5, 5") or in several - is that number; two that differ are
+// malformed (RFC 9112 § 6.3 item 5). *lengthP is -1 before the first.
+//
+static bool lengthAdd(const char* value, int len, int* lengthP)
 {
-  char* colon = (char*) memchr(line, ':', lineLen);
-  if (colon == NULL)
-    return;
+  int ix = 0;
 
-  int nameLen = (int)(colon - line);
-
-  char* value = colon + 1;
-  while (value < line + lineLen && (*value == ' ' || *value == '\t'))
-    value++;
-
-  int valueLen = lineLen - (int)(value - line);
-
-  if (nameLen == 14 && strncasecmp(line, "Content-Length", 14) == 0)
+  while (true)
   {
-    *contentLengthP = 0;
-    for (int i = 0; i < valueLen && value[i] >= '0' && value[i] <= '9'; i++)
-      *contentLengthP = *contentLengthP * 10 + (value[i] - '0');
-  }
-  else if (nameLen == 17 && strncasecmp(line, "Transfer-Encoding", 17) == 0)
-  {
-    if (valueLen >= 7)
+    long long length = 0;
+    int       digits = 0;
+
+    while ((ix < len) && ((value[ix] == ' ') || (value[ix] == '\t')))
+      ++ix;
+
+    for (; (ix < len) && (value[ix] >= '0') && (value[ix] <= '9'); ix++, digits++)
     {
-      for (int i = 0; i <= valueLen - 7; i++)
+      length = length * 10 + (value[ix] - '0');
+      if (length > INT_MAX)
+        return false;
+    }
+
+    if ((digits == 0) || ((*lengthP != -1) && (*lengthP != length)))
+      return false;
+    *lengthP = (int) length;
+
+    while ((ix < len) && ((value[ix] == ' ') || (value[ix] == '\t')))
+      ++ix;
+
+    if (ix == len)
+      return true;
+    if (value[ix++] != ',')
+      return false;
+  }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// listHas - is the token in the comma-separated list?
+//
+static bool listHas(const char* list, int len, const char* token, int tokenLen)
+{
+  int ix = 0;
+
+  while (ix < len)
+  {
+    while ((ix < len) && ((list[ix] == ' ') || (list[ix] == '\t') || (list[ix] == ',')))
+      ++ix;
+
+    int start = ix;
+
+    while ((ix < len) && (list[ix] != ',') && (list[ix] != ' ') && (list[ix] != '\t'))
+      ++ix;
+
+    if ((ix - start == tokenLen) && (strncasecmp(&list[start], token, tokenLen) == 0))
+      return true;
+  }
+
+  return false;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// chunkSize - the size on a chunk's first line; -1: malformed, or more than an int holds
+//
+// Hexadecimal digits, then blanks and an extension, which are skipped.
+//
+static int chunkSize(const char* line, int len)
+{
+  long long size = 0;
+  int       ix;
+
+  for (ix = 0; ix < len; ix++)
+  {
+    char c = line[ix];
+
+    if ((c >= '0') && (c <= '9'))
+      size = size * 16 + (c - '0');
+    else if ((c >= 'a') && (c <= 'f'))
+      size = size * 16 + (c - 'a' + 10);
+    else if ((c >= 'A') && (c <= 'F'))
+      size = size * 16 + (c - 'A' + 10);
+    else
+      break;
+
+    if (size > INT_MAX)
+      return -1;
+  }
+
+  if (ix == 0)
+    return -1;
+
+  while ((ix < len) && ((line[ix] == ' ') || (line[ix] == '\t')))
+    ++ix;
+
+  return ((ix == len) || (line[ix] == ';'))? (int) size : -1;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// chunksScan - the chunked body that starts at sP->body: its length and its end
+//
+// 0: all of it is in the buffer. 1: it is not. 2: all but the end of its trailers. -1: malformed.
+//
+static int chunksScan(const char* buf, int len, ResponseScan* sP)
+{
+  int       pos   = sP->body;
+  long long total = 0;
+  int       lineLen;
+
+  while (true)
+  {
+    int next = lineEnd(buf, len, pos, &lineLen);
+
+    if (next == -1)
+      return 1;
+
+    int size = chunkSize(&buf[pos], lineLen);
+
+    if ((size == -1) || (total + size > INT_MAX))
+      return -1;
+
+    pos = next;
+    if (size == 0)
+      break;
+
+    total += size;
+    if (len - pos <= size)
+      return 1;
+
+    pos += size;
+    if (buf[pos] == '\r')
+    {
+      if (++pos == len)
+        return 1;
+    }
+    if (buf[pos++] != '\n')
+      return -1;
+  }
+
+  sP->bodyLen = (int) total;
+
+  //
+  // The trailers: up to an empty line
+  //
+  do
+  {
+    pos = lineEnd(buf, len, pos, &lineLen);
+    if (pos == -1)
+      return 2;
+  } while (lineLen != 0);
+
+  sP->end = pos;
+  return 0;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// statusLine - the status code of a status line, "HTTP/<version> <three digits>[ <reason>]"; -1: it is none
+//
+static int statusLine(const char* line, int len)
+{
+  const char* p   = (const char*) memchr(line, ' ', len);
+  const char* end = &line[len];
+
+  if ((p == NULL) || (end - p < 4))
+    return -1;
+
+  if ((p[1] < '1') || (p[1] > '9') || (p[2] < '0') || (p[2] > '9') || (p[3] < '0') || (p[3] > '9') || ((end - p > 4) && (p[4] != ' ')))
+    return -1;
+
+  return (p[1] - '0') * 100 + (p[2] - '0') * 10 + (p[3] - '0');
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// responseScan - find the response in the connection's buffer, without changing the buffer
+//
+// 0: all of the response is in the buffer. 1: it is not. 2: it is if the peer has closed the connection - a body
+// without a length ends there (RFC 9112 § 6.3 item 8). -1: malformed.
+//
+static int responseScan(const CorRestClientConn* conn, ResponseScan* sP)
+{
+  const char* buf  = conn->buf;
+  int         len  = conn->bufLen;
+  int         next = 0;
+  int         lineLen;
+  int         contentLength;
+  bool        close;
+  bool        keepAlive;
+
+  //
+  // Interim responses (1xx) are headers only, and come before the response they announce (RFC 9110 § 15.2).
+  // 101 is a final one: another protocol follows.
+  //
+  do
+  {
+    sP->start = next;
+
+    int prefix = (len - next < 5)? len - next : 5;
+
+    if (strncmp(&buf[next], "HTTP/", prefix) != 0)
+      return -1;
+
+    next = lineEnd(buf, len, next, &lineLen);
+    if (next == -1)
+      return 1;
+
+    sP->statusCode = statusLine(&buf[sP->start], lineLen);
+    if (sP->statusCode == -1)
+      return -1;
+
+    sP->headers    = next;
+    sP->chunked    = false;
+    contentLength  = -1;
+    close          = false;
+    keepAlive      = (strncmp(&buf[sP->start], "HTTP/1.0", 8) != 0);   // RFC 9112 § 9.3: HTTP/1.0 persists only on "keep-alive"
+
+    while (true)
+    {
+      const char* line = &buf[next];
+
+      next = lineEnd(buf, len, next, &lineLen);
+      if (next == -1)
+        return 1;
+      if (lineLen == 0)
+        break;
+
+      const char* colon = (const char*) memchr(line, ':', lineLen);
+
+      if (colon == NULL)
+        continue;
+
+      int         nameLen  = (int) (colon - line);
+      const char* value    = &colon[1];
+      int         valueLen = lineLen - nameLen - 1;
+
+      if ((nameLen == 14) && (strncasecmp(line, "Content-Length", 14) == 0))
       {
-        if (strncasecmp(value + i, "chunked", 7) == 0)
-        {
-          *chunkedP = true;
-          break;
-        }
+        if (lengthAdd(value, valueLen, &contentLength) == false)
+          return -1;
+      }
+      else if ((nameLen == 17) && (strncasecmp(line, "Transfer-Encoding", 17) == 0))
+        sP->chunked = sP->chunked || listHas(value, valueLen, "chunked", 7);
+      else if ((nameLen == 10) && (strncasecmp(line, "Connection", 10) == 0))
+      {
+        close     = close     || listHas(value, valueLen, "close", 5);
+        keepAlive = keepAlive || listHas(value, valueLen, "keep-alive", 10);
       }
     }
-  }
-  else if (nameLen == 10 && strncasecmp(line, "Connection", 10) == 0)
+  } while ((sP->statusCode < 200) && (sP->statusCode != 101));
+
+  sP->body      = next;
+  sP->end       = next;
+  sP->bodyLen   = -1;
+  sP->keepAlive = keepAlive && (close == false);
+
+  if (conn->head || (sP->statusCode < 200) || (sP->statusCode == 204) || (sP->statusCode == 304))
   {
-    if (valueLen >= 5 && strncasecmp(value, "close", 5) == 0)
-      *keepAliveP = false;
-    else if (valueLen >= 10 && strncasecmp(value, "keep-alive", 10) == 0)
-      *keepAliveP = true;
-  }
-}
-
-
-
-// -----------------------------------------------------------------------------
-//
-// chunkedComplete - Read-only check: is the chunked body complete?
-//
-static int chunkedComplete(char* buf, int len, int* totalBodyLen)
-{
-  char* src    = buf;
-  char* srcEnd = buf + len;
-  int   bodyLen = 0;
-  int   lineLen;
-
-  while (src < srcEnd)
-  {
-    char* next = findCRLF(src, (int)(srcEnd - src), &lineLen);
-    if (next == NULL)
-      return 1;
-
-    long chunkSize = 0;
-    for (int i = 0; i < lineLen; i++)
-    {
-      char c = src[i];
-      if (c >= '0' && c <= '9')
-        chunkSize = chunkSize * 16 + (c - '0');
-      else if (c >= 'a' && c <= 'f')
-        chunkSize = chunkSize * 16 + (c - 'a' + 10);
-      else if (c >= 'A' && c <= 'F')
-        chunkSize = chunkSize * 16 + (c - 'A' + 10);
-      else if (c == ';')
-        break;
-      else
-        return -1;
-    }
-
-    src = next;
-
-    if (chunkSize == 0)
-    {
-      *totalBodyLen = bodyLen;
-      return 0;
-    }
-
-    if (srcEnd - src < chunkSize + 2)
-      return 1;
-
-    bodyLen += (int) chunkSize;
-    src += chunkSize;
-
-    if (src + 1 < srcEnd && src[0] == '\r' && src[1] == '\n')
-      src += 2;
-    else if (src < srcEnd && src[0] == '\n')
-      src += 1;
-    else
-      return 1;
-  }
-
-  return 1;
-}
-
-
-
-// -----------------------------------------------------------------------------
-//
-// corRestClientResponseComplete - Read-only check: is the full response in the buffer?
-//
-int corRestClientResponseComplete(CorRestClientConn* conn)
-{
-  char* buf = conn->buf;
-  int   len = conn->bufLen;
-  char* p   = buf;
-  char* end = buf + len;
-  int   lineLen;
-  char* nextLine;
-
-  nextLine = findCRLF(p, len, &lineLen);
-  if (nextLine == NULL)
-    return 1;
-  p = nextLine;
-
-  int   contentLength = -1;
-  bool  chunked       = false;
-  bool  keepAlive     = (len < 8) || (strncmp(buf, "HTTP/1.0", 8) != 0);   // RFC 9112 § 9.3: HTTP/1.0 persists only on "keep-alive"
-
-  while (p < end)
-  {
-    nextLine = findCRLF(p, (int)(end - p), &lineLen);
-    if (nextLine == NULL)
-      return 1;
-
-    if (lineLen == 0)
-    {
-      p = nextLine;
-      break;
-    }
-
-    scanHeaderValue(p, lineLen, &contentLength, &chunked, &keepAlive);
-    p = nextLine;
-  }
-
-  int available = (int)(end - p);
-
-  if (chunked)
-  {
-    int dechunkedLen = 0;
-    return chunkedComplete(p, available, &dechunkedLen);
-  }
-  else if (contentLength >= 0)
-  {
-    return (available >= contentLength) ? 0 : 1;
-  }
-  else
-  {
-    char* statusP = buf;
-    while (statusP < p && *statusP != ' ')
-      statusP++;
-    if (statusP < p)
-    {
-      statusP++;
-      int code = 0;
-      if (end - statusP >= 3)
-        code = (statusP[0] - '0') * 100 + (statusP[1] - '0') * 10 + (statusP[2] - '0');
-
-      if (code == 204 || code == 304 || (code >= 100 && code < 200))
-        return 0;
-    }
-
-    if (!keepAlive)
-      return 1;
-
+    sP->chunked = false;       // no body, whatever the header says of one
     return 0;
   }
-}
 
+  if (sP->chunked)
+    return chunksScan(buf, len, sP);
 
-
-// -----------------------------------------------------------------------------
-//
-// parseStatusLine - Parse "HTTP/1.x STATUS TEXT\r\n"
-//
-static int parseStatusLine(char* line, int lineLen, CorRestClientResponse* resp)
-{
-  char* p   = line;
-  char* end = line + lineLen;
-
-  while (p < end && *p != ' ')
-    p++;
-  if (p >= end)
-    return -1;
-  p++;
-
-  if (end - p < 3)
-    return -1;
-
-  resp->statusCode = (p[0] - '0') * 100 + (p[1] - '0') * 10 + (p[2] - '0');
-  p += 3;
-
-  if (p < end && *p == ' ')
-    p++;
-
-  if (p < end)
+  if (contentLength >= 0)
   {
-    resp->statusText = p;
-    line[lineLen] = '\0';
+    if (len - sP->body < contentLength)
+      return 1;
+
+    sP->bodyLen = contentLength;
+    sP->end     = sP->body + contentLength;
+    return 0;
+  }
+
+  if (sP->keepAlive == false)
+  {
+    sP->bodyLen = len - sP->body;
+    sP->end     = len;
+    return 2;
   }
 
   return 0;
@@ -270,16 +368,33 @@ static int parseStatusLine(char* line, int lineLen, CorRestClientResponse* resp)
 
 // -----------------------------------------------------------------------------
 //
-// addResponseHeader - Add a header to response (dynamic array)
+// corRestClientResponseComplete - Read-only check: is the full response in the buffer?
 //
-static void addResponseHeader(CorRestClientResponse* resp, char* name, char* value)
+// 0: it is. 1: not yet - or the end of the connection will tell. -1: malformed.
+//
+int corRestClientResponseComplete(CorRestClientConn* conn)
+{
+  ResponseScan scan;
+  int          r = responseScan(conn, &scan);
+
+  return (r == 2)? 1 : r;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// addResponseHeader - Add a header to response (dynamic array); false: out of memory
+//
+static bool addResponseHeader(CorRestClientResponse* resp, char* name, char* value)
 {
   if (resp->headerCount >= resp->headerSize)
   {
-    int newSize = resp->headerSize + COR_REST_KV_GROW_SIZE;
-    CorRestKeyValue* newV = (CorRestKeyValue*)malloc(newSize * sizeof(CorRestKeyValue));
+    int              newSize = resp->headerSize * 2;
+    CorRestKeyValue* newV    = (CorRestKeyValue*) malloc(newSize * sizeof(CorRestKeyValue));
+
     if (newV == NULL)
-      return;
+      return false;
 
     memcpy(newV, resp->headerV, resp->headerCount * sizeof(CorRestKeyValue));
     if (resp->headerV != resp->headers)
@@ -289,104 +404,75 @@ static void addResponseHeader(CorRestClientResponse* resp, char* name, char* val
     resp->headerSize = newSize;
   }
 
-  resp->headerV[resp->headerCount].key  = name;
+  resp->headerV[resp->headerCount].key   = name;
   resp->headerV[resp->headerCount].value = value;
   resp->headerCount++;
+  return true;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// parseResponseHeader - Parse a single response header line
+// headersSplit - the header lines of a scanned response, zero-terminated in place, into resp; false: out of memory
 //
-static int parseResponseHeader(char* line, int lineLen, CorRestClientResponse* resp,
-                               int* contentLengthP, bool* chunkedP, bool* keepAliveP)
+// Blanks around a value are not part of it (RFC 9112 § 5.1).
+//
+static bool headersSplit(char* buf, const ResponseScan* sP, CorRestClientResponse* resp)
 {
-  char* colon = (char*)memchr(line, ':', lineLen);
-  if (colon == NULL)
-    return -1;
+  int pos = sP->headers;
+  int lineLen;
 
-  *colon = '\0';
-  char* name  = line;
-  int nameLen = (int)(colon - line);
-
-  char* value = colon + 1;
-  while (*value == ' ' || *value == '\t')
-    value++;
-
-  int valueLen = lineLen - (int)(value - line);
-  value[valueLen] = '\0';
-
-  addResponseHeader(resp, name, value);
-
-  if (nameLen == 14 && strncasecmp(name, "Content-Length", 14) == 0)
+  while (true)
   {
-    *contentLengthP = atoi(value);
-  }
-  else if (nameLen == 17 && strncasecmp(name, "Transfer-Encoding", 17) == 0)
-  {
-    if (strcasestr(value, "chunked") != NULL)
-      *chunkedP = true;
-  }
-  else if (nameLen == 10 && strncasecmp(name, "Connection", 10) == 0)
-  {
-    if (strncasecmp(value, "close", 5) == 0)
-      *keepAliveP = false;
-    else if (strncasecmp(value, "keep-alive", 10) == 0)
-      *keepAliveP = true;
-  }
+    char* line = &buf[pos];
 
-  return 0;
+    pos = lineEnd(buf, sP->body, pos, &lineLen);
+    if (lineLen == 0)
+      return true;
+
+    char* colon = (char*) memchr(line, ':', lineLen);
+
+    if (colon == NULL)
+      continue;
+
+    char* value = &colon[1];
+    char* end   = &line[lineLen];
+
+    while ((value < end) && ((*value == ' ') || (*value == '\t')))
+      ++value;
+    while ((end > value) && ((end[-1] == ' ') || (end[-1] == '\t')))
+      --end;
+
+    *colon = 0;
+    *end   = 0;
+
+    if (addResponseHeader(resp, line, value) == false)
+      return false;
+  }
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// dechunk - Dechunk a chunked transfer-encoded body in place
+// dechunk - a scanned chunked body, put together in place
 //
-static int dechunk(char* buf, int len, int* outLen)
+static void dechunk(char* buf, const ResponseScan* sP)
 {
-  char* src    = buf;
-  char* srcEnd = buf + len;
-  char* dst    = buf;
-  int   lineLen;
+  int from = sP->body;
+  int to   = sP->body;
+  int lineLen;
 
-  while (src < srcEnd)
+  while (to < sP->body + sP->bodyLen)
   {
-    char* next = findCRLF(src, (int)(srcEnd - src), &lineLen);
-    if (next == NULL)
-      return 1;
+    int next = lineEnd(buf, sP->end, from, &lineLen);
+    int size = chunkSize(&buf[from], lineLen);
 
-    char* sizeStr = src;
-    sizeStr[lineLen] = '\0';
-    long chunkSize = strtol(sizeStr, NULL, 16);
-
-    src = next;
-
-    if (chunkSize == 0)
-    {
-      *outLen = (int)(dst - buf);
-      return 0;
-    }
-
-    if (srcEnd - src < chunkSize + 2)
-      return 1;
-
-    memmove(dst, src, chunkSize);
-    dst += chunkSize;
-    src += chunkSize;
-
-    if (src[0] == '\r' && src[1] == '\n')
-      src += 2;
-    else if (src[0] == '\n')
-      src += 1;
-    else
-      return -1;
+    memmove(&buf[to], &buf[next], size);
+    to   += size;
+    from  = next + size + ((buf[next + size] == '\r')? 2 : 1);
   }
-
-  return 1;
 }
 
 
@@ -450,16 +536,15 @@ static int responseDetach(CorRestClientConn* conn, CorRestClientResponse* resp, 
 // corRestClientParseResponse - Parse HTTP response from conn->buf (destructive)
 //
 // 0: parsed, and the response on a copy of its own (responseDetach); 1: incomplete; -1: malformed;
-// -2: out of memory for the copy.
+// -2: out of memory. Anything but 0 leaves the response empty.
+//
+// Called when corRestClientResponseComplete has said that all of it is there, or when the peer has closed the
+// connection: a body without a length is complete then.
 //
 int corRestClientParseResponse(CorRestClientConn* conn, CorRestClientResponse* resp, CorAlloc* allocP)
 {
-  char* buf = conn->buf;
-  int   len = conn->bufLen;
-  char* p   = buf;
-  char* end = buf + len;
-  int   lineLen;
-  char* nextLine;
+  ResponseScan scan;
+  char*        buf = conn->buf;
 
   resp->headerCount = 0;
   resp->headerV     = resp->headers;
@@ -469,79 +554,58 @@ int corRestClientParseResponse(CorRestClientConn* conn, CorRestClientResponse* r
   resp->body        = NULL;
   resp->bodyLen     = 0;
 
-  nextLine = findCRLF(p, len, &lineLen);
-  if (nextLine == NULL)
-    return 1;
+  int r = responseScan(conn, &scan);
 
-  if (parseStatusLine(p, lineLen, resp) != 0)
-    return -1;
+  if ((r != 0) && (r != 2))
+    return r;
 
-  p = nextLine;
-
-  int   contentLength = -1;
-  bool  chunked       = false;
-  bool  keepAlive     = (len < 8) || (strncmp(buf, "HTTP/1.0", 8) != 0);   // RFC 9112 § 9.3: HTTP/1.0 persists only on "keep-alive"
-
-  while (p < end)
+  if (r == 2)
   {
-    nextLine = findCRLF(p, (int)(end - p), &lineLen);
-    if (nextLine == NULL)
-      return 1;
-
-    if (lineLen == 0)
-    {
-      p = nextLine;
-      break;
-    }
-
-    parseResponseHeader(p, lineLen, resp, &contentLength, &chunked, &keepAlive);
-    p = nextLine;
+    scan.end       = conn->bufLen;
+    scan.keepAlive = false;
   }
 
-  conn->keepAlive = keepAlive;
+  //
+  // The status line: its reason, if it has one, is what follows "HTTP/1.1 200 "
+  //
+  int   lineLen;
+  char* line = &buf[scan.start];
 
-  int available  = len - (int)(p - buf);
+  lineEnd(buf, conn->bufLen, scan.start, &lineLen);
 
-  if (chunked)
+  char* reason = (char*) memchr(line, ' ', lineLen) + 5;
+
+  if (reason < &line[lineLen])
   {
-    int dechunkedLen = 0;
-    int dr = dechunk(p, available, &dechunkedLen);
-
-    if (dr == 1)
-      return 1;
-    if (dr < 0)
-      return -1;
-
-    resp->body    = p;
-    resp->bodyLen = dechunkedLen;
-  }
-  else if (contentLength >= 0)
-  {
-    if (available < contentLength)
-      return 1;
-
-    resp->body    = p;
-    resp->bodyLen = contentLength;
-  }
-  else if (contentLength == -1)
-  {
-    if (resp->statusCode == 204 || resp->statusCode == 304 ||
-        (resp->statusCode >= 100 && resp->statusCode < 200))
-    {
-      resp->body    = NULL;
-      resp->bodyLen = 0;
-    }
-    else if (!keepAlive)
-    {
-      resp->body    = p;
-      resp->bodyLen = available;
-    }
-    else
-    {
-      resp->body    = NULL;
-      resp->bodyLen = 0;
-    }
+    resp->statusText = reason;
+    line[lineLen]    = 0;
   }
 
-  return responseDetach(conn, resp, allocP);
+  if (scan.chunked)
+    dechunk(buf, &scan);
+
+  if (scan.bodyLen >= 0)
+  {
+    resp->body    = &buf[scan.body];
+    resp->bodyLen = scan.bodyLen;
+  }
+
+  if ((headersSplit(buf, &scan, resp) == false) || (responseDetach(conn, resp, allocP) != 0))
+  {
+    if (resp->headerV != resp->headers)
+      free(resp->headerV);
+
+    resp->headerCount = 0;
+    resp->headerV     = resp->headers;
+    resp->headerSize  = COR_REST_INITIAL_KV_SLOTS;
+    resp->statusText  = NULL;
+    resp->body        = NULL;
+    resp->bodyLen     = 0;
+    return -2;
+  }
+
+  resp->statusCode = scan.statusCode;
+  conn->keepAlive  = scan.keepAlive && (scan.end == conn->bufLen);   // bytes after the response: of no request
+
+  return 0;
 }

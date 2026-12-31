@@ -21,7 +21,7 @@
 
 #include "corRest/CorRestVerb.h"
 #include "corRest/CorRestKeyValue.h"
-#include "corRest/CorRestIn.h"              // COR_REST_INITIAL_KV_SLOTS, COR_REST_KV_GROW_SIZE
+#include "corRest/CorRestIn.h"              // COR_REST_INITIAL_KV_SLOTS
 
 
 
@@ -41,6 +41,7 @@
 #define CORR_ERR_TOO_MANY_REDIR -9
 #define CORR_ERR_CLOSED         -10
 #define CORR_ERR_TOO_LARGE      -11   // the response body passed the multi engine's cap (corRestClientMultiMaxResponse)
+#define CORR_ERR_HEADER         -12   // a control character in a header's name or value: nothing was sent
 
 
 
@@ -56,6 +57,8 @@ typedef struct CorRestClientConn
   unsigned short              port;
   bool                        tls;
   bool                        keepAlive;
+  bool                        head;        // the request was a HEAD: its response has no body, whatever its header says
+  int                         connectTimeoutMs;   // for the TLS handshake; 0: 10 seconds
   uint64_t                    lastUsed;
   char*                       buf;
   int                         bufSize;
@@ -286,6 +289,8 @@ extern void                     corRestClientMultiMaxResponse(CorRestClientMulti
 extern int                corRestClientPoolInit(int maxIdlePerHost, int idleTimeoutSec);
 extern CorRestClientConn*  corRestClientPoolGet(const char* host, unsigned short port, bool tls);
 extern void               corRestClientPoolPut(CorRestClientConn* conn);
+extern void               corRestClientPoolSweep(void);          // closes those idle for too long
+extern int                corRestClientSocket(int family);       // a TCP socket; no descriptor left: the idle connections are closed for it
 
 
 
@@ -305,7 +310,9 @@ extern int                corRestClientUrlParse(CorRestClientRequest* req);
 extern int   corRestClientTlsInit(void);
 extern void  corRestClientTlsInsecureSet(bool onoff);
 extern bool  corRestClientTlsPinSet(const char* sha256hex);    // one certificate trusted, by its SHA-256 - corRestClientTls.c
-extern int   corRestClientTlsConnect(CorRestClientConn* conn);
+extern int   corRestClientTlsStart(CorRestClientConn* conn);       // the handshake step by step: 0 started, -1 failed
+extern int   corRestClientTlsHandshake(CorRestClientConn* conn);   // 0 done; POLLIN, POLLOUT: call again when the socket is; -1 failed
+extern int   corRestClientTlsConnect(CorRestClientConn* conn);     // both, waiting
 extern int   corRestClientTlsPending(CorRestClientConn* conn);
 extern int   corRestClientTlsRead(CorRestClientConn* conn, char* buf, int len);
 extern int   corRestClientTlsWrite(CorRestClientConn* conn, const char* buf, int len);

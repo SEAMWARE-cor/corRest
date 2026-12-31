@@ -20,8 +20,9 @@
 //
 #define COR_REST_BACKEND_SUFFIX Mhd
 
-#include <stdlib.h>                       // strtoull, malloc, free, realloc
-#include <string.h>                       // memcpy, strncmp
+#include <limits.h>                       // INT_MAX
+#include <stdlib.h>                       // atoi, malloc, free, realloc
+#include <string.h>                       // memcpy, memset, strdup, strstr
 #include <stdio.h>                        // fprintf
 #include <time.h>                         // clock_gettime
 #include <stdarg.h>                       // va_list
@@ -33,11 +34,12 @@
 
 #include <microhttpd.h>
 
+#include "corAlloc/corAlloc.h"            // corAlloc
 #include "corLog/corLog.h"                // COR_V
 
 #include "corRest/CorRestVerb.h"          // CorVerbPost, ...
 #include "corRest/CorRestState.h"         // CorRestState, corRest
-#include "corRest/corRestStateInit.h"     // corRestStateInit, corRestStateRelease
+#include "corRest/corRestStateInit.h"     // corRestStateInit, corRestStateRelease, corRestUrlPathNormalize
 #include "corRest/corRestHooks.h"         // CorRestHook, corRestSetMaxRequestSize
 #include "corRest/corRestProblem.h"       // COR_REST_ERROR_*, corRestProblem
 #include "corRest/corRestStream.h"        // CorRestStream, corRestStreamWrite, corRestStreamEnd
@@ -265,6 +267,18 @@ bool corRestStreamWrite(CorRestStream* sP, const char* data, int len)
       sP->cut = true;                                 // the reader closes the connection
     else
     {
+      //
+      // What MHD has taken makes room, before the buffer grows: a stream that never runs empty is no longer
+      // than what waits in it
+      //
+      if ((need > sP->size) && (sP->off > 0))
+      {
+        memmove(sP->buf, &sP->buf[sP->off], sP->len - sP->off);
+        sP->len -= sP->off;
+        need    -= sP->off;
+        sP->off  = 0;
+      }
+
       if (need > sP->size)
       {
         size_t size = (sP->size == 0) ? 4096 : sP->size;
@@ -421,7 +435,6 @@ static void mhdUpgradeHandler
   (void) req_cls;
 
   uP->take(sock, extra_in, (int) extra_in_size, mhdUpgradeClose, urh, uP->ctx);
-  free(uP);
 }
 
 
@@ -432,7 +445,7 @@ static void mhdUpgradeHandler
 //
 static enum MHD_Result mhdUpgradeQueue(struct MHD_Connection* connection, CorRestUpgradeTake take, void* ctx)
 {
-  MhdUpgrade* uP = (MhdUpgrade*) malloc(sizeof(MhdUpgrade));
+  MhdUpgrade* uP = (MhdUpgrade*) corAlloc(&corRest.kalloc, sizeof(MhdUpgrade));   // the request ends after the hand-over
 
   if (uP == NULL)
     return MHD_NO;
@@ -443,10 +456,7 @@ static enum MHD_Result mhdUpgradeQueue(struct MHD_Connection* connection, CorRes
   struct MHD_Response* response = MHD_create_response_for_upgrade(mhdUpgradeHandler, uP);
 
   if (response == NULL)
-  {
-    free(uP);
     return MHD_NO;
-  }
 
   CorRestKeyValue headerV[COR_REST_RESPONSE_HEADERS_MAX];
   int             headers = corRestResponseHeaderVBuild(headerV, COR_REST_RESPONSE_HEADERS_MAX);
@@ -491,6 +501,19 @@ static enum MHD_Result mhdConnectionHandler
     corRestP  = conP;
 
     corRestStateInit(connection, url, method);
+
+    //
+    // MHD has taken the query off, and decoded the path: a '?' in it is one the client sent as %3F - part of
+    // the path, not the start of a query
+    //
+    if (corRest.in.urlParams != NULL)
+    {
+      free(corRest.in.urlPath);
+      corRest.in.urlPath   = strdup(url);
+      corRest.in.urlParams = NULL;
+      corRestUrlPathNormalize();
+    }
+
     corRest.listener = (int) (intptr_t) cls;           // the daemon's: 0 corRestBackendStart's, 1 corRestBackendListen's
 
     // Create this connection's application state (e.g. per-conn corNgsild),
@@ -540,6 +563,16 @@ static enum MHD_Result mhdConnectionHandler
     {
       corRestProblem(413, COR_REST_ERROR_REQUEST_LENGTH, "Request Entity Too Large",
                     "request body exceeds broker limit of %llu bytes", corRestMaxRequestSize);
+      *uploadDataSize = 0;
+      return MHD_YES;
+    }
+
+    //
+    // A body's size is an int, whatever the cap - none included
+    //
+    if (*uploadDataSize > (size_t) (INT_MAX - 8192 - corRest.in.payloadSize))
+    {
+      corRestProblem(413, COR_REST_ERROR_REQUEST_LENGTH, "Request Entity Too Large", "request body exceeds 2 GiB");
       *uploadDataSize = 0;
       return MHD_YES;
     }
@@ -820,6 +853,12 @@ int corRestBackendLoops(void)
 //
 int corRestBackendStart(unsigned short port, int poolSize, char* keyPem, char* certPem)
 {
+  if ((keyPem == NULL) != (certPem == NULL))
+  {
+    fprintf(stderr, "corRestInit: HTTPS needs a key and a certificate, and there is only one of them\n");
+    return -1;                                         // not served in the clear instead
+  }
+
   // MHD_ALLOW_SUSPEND_RESUME (which bundles MHD_USE_ITC) lets the I/O threads
   // suspend a connection and hand it to the async worker pool; the worker
   // resumes it once the response is built.
@@ -842,7 +881,7 @@ int corRestBackendStart(unsigned short port, int poolSize, char* keyPem, char* c
   unsigned int flags = MHD_USE_SELECT_INTERNALLY | MHD_USE_EPOLL | MHD_ALLOW_SUSPEND_RESUME | MHD_ALLOW_UPGRADE | MHD_USE_ERROR_LOG;
   size_t       memory = (connectionMemory != 0) ? connectionMemory : 32 * 1024;
 
-  if ((keyPem != NULL) && (certPem != NULL))
+  if (keyPem != NULL)
     mhdDaemon = MHD_start_daemon(
       flags | MHD_USE_TLS,
       port,

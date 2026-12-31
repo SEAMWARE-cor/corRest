@@ -6,8 +6,9 @@
 // Copyright 2026 Seamware
 // SPDX-License-Identifier: Apache-2.0
 //
-#include <stdlib.h>                     // calloc, realloc, free, atoi
-#include <string.h>                     // strncpy, strstr, strcmp, memcpy, strcasecmp, strlen
+#include <limits.h>                     // INT_MAX
+#include <stdlib.h>                     // calloc, malloc, free, strtol
+#include <string.h>                     // strstr, strcmp, memcpy, strcasecmp, strlen
 #include <stdio.h>                      // fprintf, snprintf
 #include <time.h>                       // clock_gettime, CLOCK_MONOTONIC
 #include <pthread.h>                    // pthread_* (async worker pool)
@@ -21,7 +22,7 @@
 #include "corJson/corJsonRender.h"      // corJsonFastRender
 #include "corJson/corJsonRenderSize.h"  // corJsonFastRenderSize
 #include "corTree/corTreeBuilder.h"     // corTreeObject, corTreeString, corTreeChildAdd
-#include "corLog/corLog.h"              // COR_V
+#include "corLog/corLog.h"              // COR_E
 
 #include "corRest/CorRestVerb.h"          // CorVerbs, corRestVerbToString
 #include "corRest/CorRestService.h"       // CorRestService, CorRestServiceVector
@@ -35,6 +36,7 @@
 #include "corRest/corRestInit.h"          // Own interface
 #include "corRest/corRestUrlValueEncode.h"          // corRestUrlValueDecode
 #include "corRest/corRestInHeader.h"                // corRestInHeader
+#include "corRest/corRestOutHeader.h"               // corRestOutHeaderAdd
 
 
 
@@ -123,11 +125,11 @@ static void servicePrepare(CorRestService* serviceP, CorRestServiceSimplified* s
   serviceP->charsBeforeSecondWildcard     = 0;
   serviceP->charsBeforeSecondWildcardSum  = 0;
   serviceP->matchForSecondWildcardLen     = 0;
-  serviceP->matchForSecondWildcard[0]     = 0;
+  serviceP->matchForSecondWildcard        = "";
   serviceP->matchForThirdWildcardLen      = 0;
-  serviceP->matchForThirdWildcard[0]      = 0;
+  serviceP->matchForThirdWildcard         = "";
   serviceP->matchAfterLastWildcardLen     = 0;
-  serviceP->matchAfterLastWildcard[0]     = 0;
+  serviceP->matchAfterLastWildcard        = "";
 
   char*  wildCardStart    = NULL;  // start of literal between *#1 and *#2
   char*  wildCardEnd      = NULL;  // end of literal between *#1 and *#2
@@ -185,43 +187,23 @@ static void servicePrepare(CorRestService* serviceP, CorRestServiceSimplified* s
     if (wildCardEnd == NULL)
       wildCardEnd = &serviceP->url[ix];
 
+    serviceP->matchForSecondWildcard    = wildCardStart;
     serviceP->matchForSecondWildcardLen = wildCardEnd - wildCardStart;
 
-    if (serviceP->matchForSecondWildcardLen > 0 &&
-        serviceP->matchForSecondWildcardLen < (int) sizeof(serviceP->matchForSecondWildcard))
+    if (thirdWildEnd != NULL)
     {
-      strncpy(serviceP->matchForSecondWildcard, wildCardStart, serviceP->matchForSecondWildcardLen);
-      serviceP->matchForSecondWildcard[serviceP->matchForSecondWildcardLen] = 0;
-    }
-
-    if (serviceP->wildcards >= 3 && thirdWildStart != NULL)
-    {
-      if (thirdWildEnd == NULL)
-        thirdWildEnd = &serviceP->url[ix];
-
+      serviceP->matchForThirdWildcard    = thirdWildStart;
       serviceP->matchForThirdWildcardLen = thirdWildEnd - thirdWildStart;
-
-      if (serviceP->matchForThirdWildcardLen > 0 &&
-          serviceP->matchForThirdWildcardLen < (int) sizeof(serviceP->matchForThirdWildcard))
-      {
-        strncpy(serviceP->matchForThirdWildcard, thirdWildStart, serviceP->matchForThirdWildcardLen);
-        serviceP->matchForThirdWildcard[serviceP->matchForThirdWildcardLen] = 0;
-      }
     }
 
     // Literal suffix AFTER the last '*' (e.g. ".../attrs/*/value"). Only for
     // 2+ wildcards — for a single wildcard the after-* literal is already held
     // in matchForSecondWildcard (the "wildcard not at end" case). 0-length =>
     // the last wildcard runs to end-of-string (the common case), a no-op.
-    if (serviceP->wildcards >= 2 && afterLastWild != NULL)
+    if (serviceP->wildcards >= 2)
     {
-      int suffixLen = (int) (&serviceP->url[ix] - afterLastWild);
-      if (suffixLen > 0 && suffixLen < (int) sizeof(serviceP->matchAfterLastWildcard))
-      {
-        strncpy(serviceP->matchAfterLastWildcard, afterLastWild, suffixLen);
-        serviceP->matchAfterLastWildcard[suffixLen] = 0;
-        serviceP->matchAfterLastWildcardLen = suffixLen;
-      }
+      serviceP->matchAfterLastWildcard    = afterLastWild;
+      serviceP->matchAfterLastWildcardLen = &serviceP->url[ix] - afterLastWild;
     }
   }
 
@@ -235,17 +217,34 @@ static void servicePrepare(CorRestService* serviceP, CorRestServiceSimplified* s
 
 // -----------------------------------------------------------------------------
 //
+// outOfMemory - a request that is not all there is not run: its answer
+//
+static void outOfMemory(void)
+{
+  corRestProblem(500, COR_REST_ERROR_INTERNAL, "Internal Error", "out of memory");
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // corRestUriParamAdd - add URI parameter to dynamic array, growing if needed
+//
+// Twice the size each time: the array it leaves stays in the request's arena, and all of them together are never
+// more than the last one.
 //
 void corRestUriParamAdd(char* name, char* value)
 {
   if (corRest.in.uriParamCount >= corRest.in.uriParamSize)
   {
-    int newSize = corRest.in.uriParamSize + COR_REST_KV_GROW_SIZE;
+    int newSize = corRest.in.uriParamSize * 2;
     CorRestKeyValue* newV = (CorRestKeyValue*) corAlloc(&corRest.kalloc, newSize * sizeof(CorRestKeyValue));
 
     if (newV == NULL)
+    {
+      outOfMemory();
       return;
+    }
 
     memcpy(newV, corRest.in.uriParamV, corRest.in.uriParamCount * sizeof(CorRestKeyValue));
 
@@ -332,11 +331,14 @@ void corRestHttpHeaderAdd(const char* key, const char* value)
 {
   if (corRest.in.httpHeaderCount >= corRest.in.httpHeaderSize)
   {
-    int newSize = corRest.in.httpHeaderSize + COR_REST_KV_GROW_SIZE;
+    int newSize = corRest.in.httpHeaderSize * 2;
     CorRestKeyValue* newV = (CorRestKeyValue*) corAlloc(&corRest.kalloc, newSize * sizeof(CorRestKeyValue));
 
     if (newV == NULL)
+    {
+      outOfMemory();
       return;
+    }
 
     memcpy(newV, corRest.in.httpHeaderV, corRest.in.httpHeaderCount * sizeof(CorRestKeyValue));
 
@@ -383,6 +385,41 @@ static bool keyHookReplay(CorNode* containerP, int depth)
 
 // -----------------------------------------------------------------------------
 //
+// allowHeaderAdd - the verbs a path has, as the Allow header
+//
+static void allowHeaderAdd(const char* allow)
+{
+  char* value = corAllocStrdup(&corRest.kalloc, allow);
+
+  if (value != NULL)
+    corRestOutHeaderAdd("Allow", value);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// renderBuffer - room for a rendered body of 'size' bytes and its NUL; NULL, and the status is 500: there is none
+//
+// size: as corJson counts it, an int - INT_MAX, or a count that has wrapped, is a body no buffer is made for.
+//
+static char* renderBuffer(int size)
+{
+  char* buf = ((size >= 0) && (size < INT_MAX)) ? corAlloc(&corRest.kalloc, size + 1) : NULL;
+
+  if (buf == NULL)
+  {
+    COR_E("no memory for a response body of %d bytes", size);
+    corRest.out.httpStatusCode = 500;
+  }
+
+  return buf;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // corRestProcessRequest - run the request-dispatch core on the bound corRest state
 //
 // Connection-free: consumes corRest.in (verb, url, headers, params, requestTree)
@@ -401,6 +438,12 @@ void corRestProcessRequest(void)
   // reset/populate/read all inside this atomic dispatch, so no stale values
   // leak in. (The whole final call runs without yielding to the pool.)
   corRestPreDispatchHook();
+
+  if (corRest.in.urlPath == NULL)                    // corRestStateInit had no memory for it
+  {
+    outOfMemory();
+    goto respond;
+  }
 
   // TS 104-176 § 6.2.2 — POST/PATCH/PUT without Content-Length: emit 411 with no
   // body and skip everything else.
@@ -552,12 +595,15 @@ void corRestProcessRequest(void)
       corRest.in.requestTree = NULL;
   }
 
-  // Extract ?pretty=N (remove from param list so it doesn't hit validation)
+  // Extract ?pretty=N (remove from param list so it doesn't hit validation). 16 at most: the
+  // response has N spaces per level and member, and N is the client's.
   for (int i = 0; i < corRest.in.uriParamCount; i++)
   {
     if (strcmp(corRest.in.uriParamV[i].key, "pretty") == 0)
     {
-      corRest.in.prettySpaces = atoi(corRest.in.uriParamV[i].value);
+      long spaces = strtol(corRest.in.uriParamV[i].value, NULL, 10);
+
+      corRest.in.prettySpaces = (spaces > 16) ? 16 : (spaces < 0) ? 0 : (int) spaces;
 
       // Remove from param list
       corRest.in.uriParamCount--;
@@ -575,7 +621,7 @@ void corRestProcessRequest(void)
     // <empty>". Surface this as 400 BadRequestData rather than 404
     // ResourceNotFound: there's no route the path could have matched,
     // but the request is malformed, not pointing at the wrong place.
-    if (corRest.in.urlPath != NULL && strstr(corRest.in.urlPath, "//") != NULL)
+    if (strstr(corRest.in.urlPath, "//") != NULL)
     {
       corRestProblem(400, COR_REST_ERROR_BAD_REQUEST, "Invalid URL Path",
                     "empty path segment in '%s' (likely a missing URL "
@@ -592,9 +638,15 @@ void corRestProcessRequest(void)
     // a matching wildcard route NUL-terminates urlPath in place to delimit
     // its wildcard value. Capture the full path first so the 404/405 detail
     // reports the resource the client actually requested, not a truncation.
-    const char* reqPath = (corRest.in.urlPath != NULL) ? corAllocStrdup(&corRest.kalloc, corRest.in.urlPath) : "?";
+    const char* reqPath = corAllocStrdup(&corRest.kalloc, corRest.in.urlPath);
 
-    char allow[128];
+    if (reqPath == NULL)
+    {
+      outOfMemory();
+      goto respond;
+    }
+
+    char allow[128];                               // room for every verb there is
     int  pos = 0;
     for (int v = 0; v < CorVerbs; v++)
     {
@@ -603,15 +655,13 @@ void corRestProcessRequest(void)
       // The full path back before every probe: one that matched a wildcard route cut it short, and the
       // next verb's routes matched the shorter path - DELETE /temporal/entities/*/attrs/* left
       // /temporal/entities/{id}, and HEAD (from GET /temporal/entities/*) was in the Allow list
-      if (corRest.in.urlPath != NULL)
-        strcpy(corRest.in.urlPath, reqPath);
+      strcpy(corRest.in.urlPath, reqPath);
 
       CorRestService* probe = corRestServiceLookup(&routesOf()[v]);
       if (probe == NULL) continue;
       if (pos > 0) { allow[pos++] = ','; allow[pos++] = ' '; }
       const char* vs = corRestVerbToString((CorRestVerb) v);
       int         vl = strlen(vs);
-      if (pos + vl >= (int) sizeof(allow)) break;
       memcpy(&allow[pos], vs, vl);
       pos += vl;
     }
@@ -619,9 +669,7 @@ void corRestProcessRequest(void)
 
     if (pos > 0)
     {
-      corRest.out.headerV[corRest.out.headerCount].key   = "Allow";
-      corRest.out.headerV[corRest.out.headerCount].value = corAllocStrdup(&corRest.kalloc, allow);
-      corRest.out.headerCount++;
+      allowHeaderAdd(allow);
       corRestProblem(405, COR_REST_ERROR_METHOD, "Method Not Allowed",
                     "%s %s — supported methods: %s",
                     corRest.in.verbString ? corRest.in.verbString : "?",
@@ -796,14 +844,24 @@ void corRestProcessRequest(void)
 
   if (corRest.out.problemType != NULL && corRest.out.responseTree == NULL)
   {
-    corRest.out.responseTree = corTreeObject(corRest.kallocP, NULL);
-    corTreeChildAdd(corRest.out.responseTree, corTreeString (corRest.kallocP, "type", corRest.out.problemType));
-    corTreeChildAdd(corRest.out.responseTree, corTreeString (corRest.kallocP, "title", corRest.out.problemTitle));
-    corTreeChildAdd(corRest.out.responseTree, corTreeInteger(corRest.kallocP, "status", corRest.out.httpStatusCode));
-    corTreeChildAdd(corRest.out.responseTree, corTreeString (corRest.kallocP, "detail", corRest.out.problemDetail));
+    CorNode* problemP = corTreeObject(corRest.kallocP, NULL);
+    CorNode* memberV[4];
+
+    memberV[0] = corTreeString (corRest.kallocP, "type",   corRest.out.problemType);
+    memberV[1] = corTreeString (corRest.kallocP, "title",  corRest.out.problemTitle);
+    memberV[2] = corTreeInteger(corRest.kallocP, "status", corRest.out.httpStatusCode);
+    memberV[3] = corTreeString (corRest.kallocP, "detail", corRest.out.problemDetail);
+
+    for (int i = 0; (i < 4) && (problemP != NULL); i++)   // out of memory: the members there are, or no body at all
+    {
+      if (memberV[i] != NULL)
+        corTreeChildAdd(problemP, memberV[i]);
+    }
+
+    corRest.out.responseTree = problemP;
 
     // RFC 9457 §3.2 extension members (e.g. registrationId of a failed forward).
-    if (corRest.out.problemExtras != NULL)
+    if ((problemP != NULL) && (corRest.out.problemExtras != NULL))
     {
       CorNode* m = corRest.out.problemExtras->value.head;
       while (m != NULL)
@@ -827,16 +885,9 @@ void corRestProcessRequest(void)
     if (corRest.in.prettySpaces > 0)
     {
       corRest.corJsonP->spacesPerIndent = corRest.in.prettySpaces;
-      responseBodySize = corJsonRenderSize(corRest.corJsonP, corRest.out.responseTree) + 1;
-      responseBody     = corAlloc(&corRest.kalloc, responseBodySize);
-      if (responseBody == NULL)
-      {
-        fprintf(stderr, "corRest: response body alloc failed (need %d bytes) — arena chunk too small?\n", responseBodySize);
-        corRest.out.httpStatusCode = 500;
-        responseBody     = (char*) "";
-        responseBodySize = 0;
-      }
-      else
+      responseBody = renderBuffer(corJsonRenderSize(corRest.corJsonP, corRest.out.responseTree));
+
+      if (responseBody != NULL)
       {
         corJsonRender(corRest.corJsonP, corRest.out.responseTree, responseBody);
         responseBodySize = strlen(responseBody);
@@ -844,18 +895,14 @@ void corRestProcessRequest(void)
     }
     else
     {
-      responseBodySize = corJsonFastRenderSize(corRest.out.responseTree) + 1;
-      responseBody     = corAlloc(&corRest.kalloc, responseBodySize);
-      if (responseBody == NULL)
-      {
-        fprintf(stderr, "corRest: response body alloc failed (need %d bytes) — arena chunk too small?\n", responseBodySize);
-        corRest.out.httpStatusCode = 500;
-        responseBody     = (char*) "";
-        responseBodySize = 0;
-      }
-      else
+      responseBody = renderBuffer(corJsonFastRenderSize(corRest.out.responseTree));
+
+      if (responseBody != NULL)
         responseBodySize = corJsonFastRender(corRest.out.responseTree, responseBody);   // its length: no strlen of the body
     }
+
+    if (responseBody == NULL)
+      responseBody = (char*) "";
   }
   else if (corRest.out.payload != NULL)
   {
@@ -947,9 +994,21 @@ int corRestProcessInProcess(CorRestVerb       verb,
     corRest.userData = corRestUserDataAllocHookF();
 
   // Same logical request as the outer — reuse its start time so the inner's
-  // createdAt/modifiedAt stay consistent with the originating request.
-  corRest.requestStartTime     = outerP->requestStartTime;
-  corRest.requestStartTimeMono = outerP->requestStartTimeMono;
+  // createdAt/modifiedAt stay consistent with the originating request. With no outer request: now.
+  if (outerP != NULL)
+  {
+    corRest.requestStartTime     = outerP->requestStartTime;
+    corRest.requestStartTimeMono = outerP->requestStartTimeMono;
+  }
+  else
+  {
+    struct timespec ts;
+
+    clock_gettime(CLOCK_REALTIME, &ts);
+    corRest.requestStartTime     = (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    corRest.requestStartTimeMono = (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+  }
 
   // URI params (corRestStateInit split a trailing ?query into corRest.in.urlParams)
   corRestUriParamsParse();
@@ -968,6 +1027,8 @@ int corRestProcessInProcess(CorRestVerb       verb,
       corRest.in.payload[bodyLen] = 0;
       corRest.in.payloadSize      = bodyLen;
     }
+    else
+      outOfMemory();
   }
 
   corRestProcessRequest();
@@ -994,13 +1055,18 @@ int corRestProcessInProcess(CorRestVerb       verb,
     CorRestKeyValue* hv = (CorRestKeyValue*) corAlloc(respAllocP, n * sizeof(CorRestKeyValue));
     if (hv != NULL)
     {
+      int copied = 0;
+
       for (int i = 0; i < n; i++)
       {
-        hv[i].key   = corAllocStrdup(respAllocP, corRest.out.headerV[i].key);
-        hv[i].value = corAllocStrdup(respAllocP, corRest.out.headerV[i].value);
+        hv[copied].key   = corAllocStrdup(respAllocP, corRest.out.headerV[i].key);
+        hv[copied].value = corAllocStrdup(respAllocP, corRest.out.headerV[i].value);
+
+        if ((hv[copied].key != NULL) && (hv[copied].value != NULL))
+          ++copied;
       }
       *respHeaderVP = hv;
-      if (respHeaderCountP != NULL) *respHeaderCountP = n;
+      if (respHeaderCountP != NULL) *respHeaderCountP = copied;
     }
   }
 
@@ -1020,8 +1086,6 @@ int corRestProcessInProcess(CorRestVerb       verb,
 
 
 
-// -----------------------------------------------------------------------------
-//
 // -----------------------------------------------------------------------------
 //
 // Async worker pool (6d)
@@ -1586,11 +1650,27 @@ static bool optionsHandler(void)
   allow[pos] = 0;
 
   corRest.out.httpStatusCode = 204;
-  corRest.out.headerV[corRest.out.headerCount].key   = "Allow";
-  corRest.out.headerV[corRest.out.headerCount].value  = corAllocStrdup(&corRest.kalloc, allow);
-  corRest.out.headerCount++;
+  allowHeaderAdd(allow);
 
   return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestRoutesRelease -
+//
+void corRestRoutesRelease(CorRestServiceVector* routeV)
+{
+  for (int verb = 0; verb < CorVerbs; verb++)
+  {
+    if (routeV[verb].serviceV != NULL)
+      free(routeV[verb].serviceV);
+
+    routeV[verb].serviceV = NULL;
+    routeV[verb].services = 0;
+  }
 }
 
 
@@ -1620,17 +1700,19 @@ static int routesBuild(CorRestServiceVector* routeV, CorRestServiceSimplified se
   counts[CorVerbOptions] += services;
 
   // --- Allocate per-verb arrays ---
+  memset(routeV, 0, CorVerbs * sizeof(CorRestServiceVector));
+
   for (int verb = 0; verb < CorVerbs; verb++)
   {
-    routeV[verb].services = 0;
-    routeV[verb].serviceV = NULL;
-
     if (counts[verb] == 0)
       continue;
 
     routeV[verb].serviceV = (CorRestService*) calloc(counts[verb], sizeof(CorRestService));
     if (routeV[verb].serviceV == NULL)
+    {
+      corRestRoutesRelease(routeV);
       return -1;
+    }
   }
 
   // --- Distribute services into per-verb arrays ---
@@ -1715,6 +1797,7 @@ int corRestPrepare(CorRestServiceSimplified serviceV[], int services, int poolSi
   {
     fprintf(stderr, "corRestInit: async worker pool failed to start\n");
     corRestWorkerPoolStop();                          // joins the workers that did start
+    corRestRoutesRelease(corRestServiceV);
     return -1;
   }
 
@@ -1736,6 +1819,7 @@ int corRestStart(unsigned short port, int poolSize)
   if (corRestBackendStart(port, poolSize, httpsServerKey, httpsServerCert) != 0)
   {
     corRestWorkerPoolStop();                          // nothing was accepted - nothing is queued
+    corRestRoutesRelease(corRestServiceV);
     return -1;
   }
 
@@ -1767,5 +1851,11 @@ int corRestListen(const char* host, unsigned short port, CorRestServiceSimplifie
   if (routesBuild(corRestListenerServiceV, serviceV, services) != 0)
     return -1;
 
-  return corRestBackendListen(host, port);
+  if (corRestBackendListen(host, port) != 0)
+  {
+    corRestRoutesRelease(corRestListenerServiceV);
+    return -1;
+  }
+
+  return 0;
 }

@@ -222,6 +222,27 @@ an archive cannot hold another one.
 `libcorRest.a` links statically into its consumers. Sibling repos must be
 present (the build references `../<lib>/lib<lib>.a`).
 
+## Unit tests
+
+`test/<source>Test.c` tests `<source>.c`: plain C, on the runner of corBase (`corBase/corUnitTest.h`), each test in a process
+of its own.
+
+```bash
+make test                          # build and run them
+make test T=corRestClient          # those with the text in their name
+make test COR_HTTP_SERVER=both     # with both HTTP servers: each test of a server runs with each of them
+make test-san                      # under the address and undefined-behaviour sanitizers
+make test-valgrind                 # an error or a leak fails the test it is in
+make coverage                      # lines run per source file, with both servers
+```
+
+- `test/peer.c` - the other side of a client: a server in the test that answers scripted bytes (cut, slow, wrong), and helpers for
+  sockets and certificates.
+- `test/mocks.h` - the functions a test can replace, to make the system refuse memory, a socket, a thread. On Linux only (the linker's
+  `--wrap`): the tests that use them are left out elsewhere.
+
+No test uses a fixed port or the network.
+
 ## Dependencies
 
 Sibling repos (one `.a` each):

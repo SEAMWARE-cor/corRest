@@ -167,6 +167,7 @@ LIB_SOURCES   = corRestInit.c           \
                 corRestResolve.c        \
                 corRestClientPool.c     \
                 corRestClientParse.c    \
+                corRestClientRequest.c  \
                 corRestClientTls.c      \
                 corRestClientMulti.c    \
                 corRestClientAsync.c    \
@@ -211,6 +212,28 @@ FLAGSTAMP    := $(OBJDIR)/.flags
 TEST          = corRestTest
 TEST_SOURCES  = corRestTest.c
 TEST_OBJS     = $(addprefix $(OBJDIR)/,$(TEST_SOURCES:.c=.o))
+
+#
+# corRestUnitTest - the unit tests: test/<source>Test.c, one per source file or a few related ones, and the runner every
+# cor library uses for its own (../corBase/corUnitTest.c - in no archive). `make test` builds and runs them; they stay in
+# obj/. (corRestTest, above, is the server program of the functests.) They build with every COR_HTTP_SERVER and COR_WITH_*:
+# the tests of what a build leaves out are left out with it.
+#
+UNIT          = $(OBJDIR)/corRestUnitTest
+UNIT_SOURCES  = $(wildcard test/*Test.c) test/peer.c
+UNIT_OBJECTS  = $(UNIT_SOURCES:%.c=$(OBJDIR)/%.o) $(OBJDIR)/test/corUnitTest.o
+UNIT_DIRS     = ../corJson ../corTree ../corAlloc ../corLog ../corBase
+UNIT_ARCHIVES = $(HTTP_SERVER_ARCHIVE) $(foreach d,$(UNIT_DIRS),$(d)/lib$(notdir $(d)).a)
+UNIT_LIBS     = $(HTTP_SERVER_LIBS) -lssl -lcrypto -lpthread -lm $(TEST_LDFLAGS)
+
+#
+# The mocks - test/mocks.h names the functions that a test can replace: the linker sends the calls to them
+#
+ifeq ($(shell uname -s),Linux)
+UNIT_SOURCES += test/mocks.c
+MOCKS         = $(shell awk -F', *' '/^COR_MOCK/ { print $$2 }' test/mocks.h)
+UNIT_LIBS    += $(MOCKS:%=-Wl,--wrap=%)
+endif
 
 SO_LDFLAGS    = -L../corAlloc -L../corJson -L../corTree -L../corBase -L../corLog
 SO_LIBS       = -lcorAlloc -lcorJson -lcorTree -lcorLog -lcorBase $(HTTP_SERVER_ARCHIVE) $(HTTP_SERVER_LIBS) -lssl -lcrypto -lpthread
@@ -287,14 +310,52 @@ $(OBJDIR)/$(TEST):	$(TEST_OBJS) $(OBJDIR)/$(LIB)
 						$(CC) -o $@ $(TEST_OBJS) $(OBJDIR)/$(LIB) $(LIBS)
 
 
+$(UNIT): $(UNIT_OBJECTS) $(OBJDIR)/$(LIB)
+						$(CC) -o $@ $(UNIT_OBJECTS) $(OBJDIR)/$(LIB) $(UNIT_ARCHIVES) $(UNIT_LIBS)
+
+$(OBJDIR)/test/corUnitTest.o: ../corBase/corUnitTest.c $(FLAGSTAMP)
+						@mkdir -p $(@D)
+						$(CC) $(CFLAGS) -D_GNU_SOURCE -c $< -o $@
+
+#
+# test            the unit tests; T="<text> ..." - only those with the text in their name: make test T=corRestClient
+# test-san        under the address and undefined-behaviour sanitizers
+# test-valgrind   under valgrind: an error or a leak fails the test it is in
+# coverage        the lines each source file has, and how many of them the tests ran - in the library, or in the copy a
+#                 test has when it #includes the source for its static functions. Both HTTP servers are in it. The counts
+#                 of an object add up until it is rebuilt: after a test is taken out, `make clean` first.
+#
+# test, test-san and test-valgrind run with the COR_HTTP_SERVER of the build, as every target: make test COR_HTTP_SERVER=both
+#
+test: $(UNIT)
+						$(UNIT) $(T)
+
+test-san:
+						$(MAKE) BUILD=san EXTRA_CFLAGS="$(EXTRA_CFLAGS) -g -U_FORTIFY_SOURCE -fsanitize=address,undefined -fno-sanitize-recover=undefined" \
+						        TEST_LDFLAGS="-fsanitize=address,undefined" obj/san/corRestUnitTest
+						obj/san/corRestUnitTest $(T)
+
+test-valgrind: $(UNIT)
+						valgrind -q --leak-check=full --errors-for-leak-kinds=definite,indirect --error-exitcode=9 $(UNIT) $(T)
+
+coverage:
+						$(MAKE) BUILD=cov COR_HTTP_SERVER=both EXTRA_CFLAGS="$(EXTRA_CFLAGS) --coverage -O0" TEST_LDFLAGS=--coverage obj/cov/corRestUnitTest
+						obj/cov/corRestUnitTest > obj/cov/test.log || { cat obj/cov/test.log; exit 1; }
+						@for f in $(sort $(LIB_SOURCES) corRestBackendMhd.c corRestBackendBuiltin.c corRestBackendSelect.c); do                    \
+						   { gcov -n -o obj/cov $$f; gcov -n -o obj/cov/test/$$(basename $$f .c)Test.o test/$$(basename $$f .c)Test.c; } 2> /dev/null | \
+						   grep -A1 "^File '\(.*/\)\?$$f'" | sed -n "s/^Lines executed:\([0-9.]*\)% of \([0-9]*\)/\1 \2 $$f/p" |  \
+						   sort -n | tail -1;                                                                                       \
+						 done | sort -n | awk '{ hit += $$1 * $$2 / 100; all += $$2; printf "%6.1f %%  %4d  %s\n", $$1, $$2, $$3 }    \
+						                       END { printf "%6.1f %%  %4d  all\n", 100 * hit / all, all }'
+
 $(OBJDIR)/%.o: %.c $(FLAGSTAMP)
-						@mkdir -p $(OBJDIR)
+						@mkdir -p $(@D)
 						$(CC) $(CFLAGS) -c $< -o $@
 
 %.i: %.c
 						$(CC) $(CFLAGS) -c $^ -E > $@
 
--include $(LIB_DEPS)
+-include $(LIB_DEPS) $(TEST_OBJS:.o=.d) $(UNIT_OBJECTS:.o=.d)
 
 #
 # clientLifetimeTest - the lifetime of a client response (test/clientLifetime). Built with
@@ -310,4 +371,4 @@ clientLifetimeTest:
 						  test/clientLifetime/clientLifetimeTest.c obj/asan/$(LIB) $(LIBS)
 						obj/asan/clientLifetimeTest
 
-.PHONY: clientLifetimeTest
+.PHONY: all install di ci clean test test-san test-valgrind coverage clientLifetimeTest

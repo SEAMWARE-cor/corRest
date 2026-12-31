@@ -134,11 +134,11 @@ typedef struct CorRestService
   int                    charsBeforeFirstWildcardSum;  // sum of chars in that prefix (for fast reject)
   int                    charsBeforeSecondWildcard;    // length of text between first and second '*'
   int                    charsBeforeSecondWildcardSum; // sum of those chars
-  char                   matchForSecondWildcard[16];   // pattern between first and second '*'
+  const char*            matchForSecondWildcard;       // pattern between first and second '*' - in url, as the two below: not zero-terminated
   int                    matchForSecondWildcardLen;    // length of that pattern
-  char                   matchForThirdWildcard[16];    // pattern between second and third '*'
+  const char*            matchForThirdWildcard;        // pattern between second and third '*'
   int                    matchForThirdWildcardLen;     // length of that pattern (0 if no third wildcard)
-  char                   matchAfterLastWildcard[16];   // literal suffix after the LAST '*' (e.g. "/value"); "" if none
+  const char*            matchAfterLastWildcard;       // literal suffix after the LAST '*' (e.g. "/value"), the end of url: zero-terminated; "" if none
   int                    matchAfterLastWildcardLen;    // length of that suffix (0 if the last wildcard runs to end)
 } CorRestService;
 

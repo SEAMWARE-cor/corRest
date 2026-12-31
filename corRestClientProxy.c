@@ -18,11 +18,11 @@
 // upper case, the lower one first, as curl reads them) or corRestClientProxySet.
 //
 #include <errno.h>                                     // errno
-#include <poll.h>                                      // poll
+#include <poll.h>                                      // POLLIN, POLLOUT
 #include <stdbool.h>                                   // bool
 #include <stdio.h>                                     // snprintf
-#include <stdlib.h>                                    // getenv, free, strtol
-#include <string.h>                                    // strlen, strncmp, strchr, strdup
+#include <stdlib.h>                                    // getenv, free, atoi
+#include <string.h>                                    // memchr, memcmp, memcpy, memset, strchr, strcspn, strdup, strlen, strncmp, strstr
 #include <strings.h>                                   // strncasecmp, strcasecmp
 #include <sys/socket.h>                                // send, recv
 #include <time.h>                                      // clock_gettime
@@ -30,6 +30,8 @@
 #include "corBase/corLinux.h"                    // MSG_NOSIGNAL (macOS: 0, SIGPIPE ignored)
 #include "corBase/corUriPasswordMask.h"                // corUriPasswordMask
 
+#include "corRest/corRestUrlValueEncode.h"             // corRestUrlValueDecode
+#include "corRest/corRestWait.h"                       // corRestWaitFd
 #include "corRest/corRestClientProxy.h"                // Own interface
 
 
@@ -82,6 +84,8 @@ static void base64(const unsigned char* in, int len, char* out)
 //
 // proxyParse - a proxy URL: [http://][user:password@]host[:port][/] (port default 1080, as curl's); false: not one
 //
+// User and password may be percent-encoded, and have to be where they contain a "/". The host starts after the last "@".
+//
 // An error names the URL with its password as "***" (corUriPasswordMask): the caller logs it, or prints it.
 //
 static bool proxyParse(const char* url, Proxy* pP, char* errBuf, int errLen)
@@ -106,10 +110,16 @@ static bool proxyParse(const char* url, Proxy* pP, char* errBuf, int errLen)
   //
   // user:password@
   //
-  const char* at    = strchr(s, '@');
-  const char* slash = strchr(s, '/');
+  const char* end = s + strcspn(s, "/");
+  const char* at  = NULL;
 
-  if ((at != NULL) && ((slash == NULL) || (at < slash)))
+  for (const char* c = s; c < end; c++)
+  {
+    if (*c == '@')
+      at = c;
+  }
+
+  if (at != NULL)
   {
     char           userinfo[360];                      // base64 of it, after "Basic ", fits auth[512]
     int            len = at - s;
@@ -122,9 +132,10 @@ static bool proxyParse(const char* url, Proxy* pP, char* errBuf, int errLen)
 
     memcpy(userinfo, s, len);
     userinfo[len] = 0;
+    corRestUrlValueDecode(userinfo);
 
     char encoded[sizeof(userinfo) * 4 / 3 + 8];
-    base64((const unsigned char*) userinfo, len, encoded);
+    base64((const unsigned char*) userinfo, strlen(userinfo), encoded);
     snprintf(pP->auth, sizeof(pP->auth), "Basic %s", encoded);
     s = at + 1;
   }
@@ -132,33 +143,46 @@ static bool proxyParse(const char* url, Proxy* pP, char* errBuf, int errLen)
   //
   // host[:port] - an IPv6 literal in brackets
   //
-  const char* end   = s + strcspn(s, "/");
-  const char* colon = NULL;
+  const char* host    = s;
+  const char* hostEnd = end;
+  const char* colon   = NULL;
 
   if (*s == '[')
   {
-    const char* close = strchr(s, ']');
-    if ((close == NULL) || (close > end))
+    const char* close = memchr(s, ']', end - s);
+    if ((close == NULL) || ((&close[1] != end) && (close[1] != ':')))
     {
       snprintf(errBuf, errLen, "proxy '%s': an IPv6 address without its ']'", corUriPasswordMask(url, shown, sizeof(shown)));
       return false;
     }
-    snprintf(pP->host, sizeof(pP->host), "%.*s", (int) (close - s - 1), s + 1);
-    colon = (close[1] == ':') ? &close[1] : NULL;
+    host    = s + 1;
+    hostEnd = close;
+    colon   = (&close[1] != end) ? &close[1] : NULL;
   }
   else
   {
     colon = memchr(s, ':', end - s);
-    snprintf(pP->host, sizeof(pP->host), "%.*s", (int) (((colon != NULL) ? colon : end) - s), s);
+    if (colon != NULL)
+      hostEnd = colon;
   }
+
+  if (hostEnd - host >= (int) sizeof(pP->host))
+  {
+    snprintf(errBuf, errLen, "proxy '%s': its host is too long", corUriPasswordMask(url, shown, sizeof(shown)));
+    return false;
+  }
+
+  memcpy(pP->host, host, hostEnd - host);              // zero-terminated by the memset
 
   long port = 1080;
 
   if (colon != NULL)
   {
-    char* after = NULL;
-    port = strtol(colon + 1, &after, 10);
-    if ((after != end) || (port <= 0) || (port > 65535))
+    port = 0;
+    for (const char* d = colon + 1; (d < end) && (port != -1); d++)
+      port = ((*d >= '0') && (*d <= '9') && (port <= 65535)) ? port * 10 + (*d - '0') : -1;
+
+    if ((port <= 0) || (port > 65535))
     {
       snprintf(errBuf, errLen, "proxy '%s': not a port", corUriPasswordMask(url, shown, sizeof(shown)));
       return false;
@@ -256,6 +280,14 @@ static bool noProxyMatch(const char* host)
       if ((colon != NULL) && (memchr(entry, ']', elen) == NULL) && (memchr(colon + 1, ':', entry + elen - colon - 1) == NULL))
         elen = colon - entry;                          // "host:port" - the port ignored (not an IPv6 address)
 
+      if (*entry == '[')
+      {
+        const char* close = memchr(entry, ']', elen);  // "[address]" or "[address]:port"
+
+        ++entry;
+        elen = (close != NULL) ? (int) (close - entry) : elen - 1;
+      }
+
       if ((elen == 1) && (*entry == '*'))
         return true;
 
@@ -333,18 +365,16 @@ int corRestClientProxyTunnel(int fd, const char* host, unsigned short port, cons
 
   if ((n < 0) || (n >= (int) sizeof(req)))
   {
-    snprintf(errBuf, errBufLen, "CONNECT %s: the request does not fit", host);
+    snprintf(errBuf, errBufLen, "CONNECT %.200s: the request does not fit", host);
     return -1;
   }
 
   //
-  // Sent - the socket may be non-blocking (the multi engine's): poll for room
+  // Sent - the socket is non-blocking: wait for room, inside a coroutine with a yield
   //
   for (int sent = 0; sent < n; )
   {
-    struct pollfd pfd = { fd, POLLOUT, 0 };
-
-    if (poll(&pfd, 1, msLeft(&start, timeoutMs)) <= 0)
+    if (corRestWaitFd(fd, POLLOUT, msLeft(&start, timeoutMs), NULL) <= 0)
     {
       snprintf(errBuf, errBufLen, "proxy %s:%d: CONNECT not sent (timeout)", routeP->host, routeP->port);
       return -1;
@@ -378,9 +408,7 @@ int corRestClientProxyTunnel(int fd, const char* host, unsigned short port, cons
       return -1;
     }
 
-    struct pollfd pfd = { fd, POLLIN, 0 };
-
-    if (poll(&pfd, 1, msLeft(&start, timeoutMs)) <= 0)
+    if (corRestWaitFd(fd, POLLIN, msLeft(&start, timeoutMs), NULL) <= 0)
     {
       snprintf(errBuf, errBufLen, "proxy %s:%d: no answer to CONNECT (timeout)", routeP->host, routeP->port);
       return -1;

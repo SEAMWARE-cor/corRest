@@ -11,7 +11,6 @@
 
 #include "corAlloc/corAlloc.h"                           // corAlloc
 
-#include "corRest/CorRestIn.h"                             // COR_REST_KV_GROW_SIZE
 #include "corRest/CorRestState.h"                          // corRest
 #include "corRest/corRestOutHeader.h"                      // Own interface
 
@@ -23,12 +22,14 @@
 //
 bool corRestOutHeaderAdd(const char* key, const char* value)
 {
-  // Grow the array if the inline (or last-grown) capacity is exhausted.
-  // Mirrors the in-side resize in corRestInit.c — same allocator, same
-  // growth step.
+  if ((key == NULL) || (value == NULL))           // a value the caller had no memory for
+    return false;
+
+  // Grow the array if the inline (or last-grown) capacity is exhausted: to
+  // twice its size, as corRestUriParamAdd and corRestHttpHeaderAdd do.
   if (corRest.out.headerCount >= corRest.out.headerSize)
   {
-    int             newSize = corRest.out.headerSize + COR_REST_KV_GROW_SIZE;
+    int             newSize = corRest.out.headerSize * 2;
     CorRestKeyValue* newV    = (CorRestKeyValue*) corAlloc(&corRest.kalloc, newSize * sizeof(CorRestKeyValue));
 
     if (newV == NULL)

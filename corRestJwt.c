@@ -54,6 +54,8 @@ static CorNode* partJson(const char* part, int len, CorAlloc* kaP)
 //
 // numericDate - a NumericDate claim (RFC 7519 § 2), false: absent or not a number
 //
+// Bounded to 2^53 seconds, either way: a leeway added to it is still a number.
+//
 static bool numericDate(CorNode* claimsP, const char* name, long long* valueP)
 {
   CorNode* nodeP = corTreeLookup(claimsP, name);
@@ -61,12 +63,17 @@ static bool numericDate(CorNode* claimsP, const char* name, long long* valueP)
   if (nodeP == NULL)
     return false;
 
+  const long long max = 1LL << 53;
+  double          f;
+
   if (nodeP->type == CorInt)
-    *valueP = nodeP->value.i;
+    f = (double) nodeP->value.i;
   else if (nodeP->type == CorFloat)
-    *valueP = (long long) nodeP->value.f;
+    f = nodeP->value.f;
   else
     return false;
+
+  *valueP = (f > max) ? max : (f < -max) ? -max : (long long) f;
 
   return true;
 }
@@ -128,6 +135,12 @@ CorRestJwtCheck corRestJwtVerify(const char* token, const CorRestJwtExpect* expe
     return CorRestJwtMalformed;
 
   //
+  // RFC 7515 § 4.1.11: a token with extensions its receiver does not know is invalid - and none is known here
+  //
+  if (corTreeLookup(headerP, "crit") != NULL)
+    return CorRestJwtMalformed;
+
+  //
   // The signature (a token checked before is not seen here when the application finds its identity in a cache of its own)
   //
   const char*    sigText = dot2 + 1;
@@ -159,7 +172,7 @@ CorRestJwtCheck corRestJwtVerify(const char* token, const CorRestJwtExpect* expe
 
   if (expectP->now != 0)
   {
-    if ((numericDate(claimsP, "exp", &exp) == false) || (expectP->now > exp + expectP->leeway))
+    if ((numericDate(claimsP, "exp", &exp) == false) || (expectP->now >= exp + expectP->leeway))   // "before" it: RFC 7519 § 4.1.4
       return CorRestJwtExpired;
 
     if ((numericDate(claimsP, "nbf", &nbf) == true) && (expectP->now + expectP->leeway < nbf))

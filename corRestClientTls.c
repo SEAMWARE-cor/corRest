@@ -9,13 +9,15 @@
 // TLS support for the HTTP client.
 //
 
-#include <ctype.h>                              // isxdigit
-#include <poll.h>                               // POLLIN, POLLOUT
-#include <pthread.h>                            // pthread_once
-#include <stdio.h>                               // snprintf
+#include <arpa/inet.h>                           // inet_pton
+#include <ctype.h>                               // isxdigit
+#include <errno.h>                               // errno, EAGAIN, EPIPE, EPROTO, ...
+#include <poll.h>                                // POLLIN, POLLOUT
+#include <pthread.h>                             // pthread_mutex_t
 #include <stdbool.h>                             // bool
-#include <string.h>                              // strlen
-#include <unistd.h>                              // close
+#include <stdio.h>                               // sscanf
+#include <string.h>                              // memcmp, memcpy, strlen
+#include <time.h>                                // clock_gettime
 
 #include <openssl/ssl.h>                         // SSL_*, SSL_CTX_*
 #include <openssl/err.h>                         // ERR_*
@@ -31,7 +33,8 @@
 //
 // Global SSL context (one per process)
 //
-static SSL_CTX* sslCtx = NULL;
+static SSL_CTX*         sslCtx      = NULL;
+static pthread_mutex_t  sslCtxMutex = PTHREAD_MUTEX_INITIALIZER;
 
 
 
@@ -121,26 +124,130 @@ static bool pinMatches(SSL* ssl)
 //
 // corRestClientTlsInit - Create global SSL_CTX, load system CA certs
 //
+// The first TLS connection does it, if nobody has. The context is seen by other threads when it is complete.
+//
 int corRestClientTlsInit(void)
 {
-  if (sslCtx != NULL)
-    return 0;
+  int r = 0;
 
-  const SSL_METHOD* method = TLS_client_method();
-  sslCtx = SSL_CTX_new(method);
+  pthread_mutex_lock(&sslCtxMutex);
+
   if (sslCtx == NULL)
-    return -1;
-
-  if (SSL_CTX_set_default_verify_paths(sslCtx) != 1)
   {
-    // Failed to load system CA certificates - continue anyway
+    SSL_CTX* ctxP = SSL_CTX_new(TLS_client_method());
+
+    if (ctxP != NULL)
+    {
+      SSL_CTX_set_default_verify_paths(ctxP);    // without them, only a pinned or an unverified certificate is trusted
+      SSL_CTX_set_min_proto_version(ctxP, TLS1_2_VERSION);
+      SSL_CTX_set_options(ctxP, SSL_OP_NO_RENEGOTIATION);
+      SSL_CTX_set_mode(ctxP, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+      sslCtx = ctxP;
+    }
+    else
+      r = -1;
   }
 
-  SSL_CTX_set_verify(sslCtx, insecure ? SSL_VERIFY_NONE : SSL_VERIFY_PEER, NULL);
+  pthread_mutex_unlock(&sslCtxMutex);
 
-  SSL_CTX_set_min_proto_version(sslCtx, TLS1_2_VERSION);
+  return r;
+}
 
+
+
+// -----------------------------------------------------------------------------
+//
+// tlsWant - what a call of OpenSSL that did not succeed waits for: POLLIN or POLLOUT; 0: the peer has ended the stream;
+//           -1: it failed, errno says why
+//
+static int tlsWant(SSL* ssl, int r)
+{
+  int savedErrno = errno;
+  int err        = SSL_get_error(ssl, r);
+
+  if (err == SSL_ERROR_WANT_READ)
+    return POLLIN;
+  if (err == SSL_ERROR_WANT_WRITE)
+    return POLLOUT;
+  if (err == SSL_ERROR_ZERO_RETURN)
+    return 0;
+
+  //
+  // Never EAGAIN: the caller would wait for a socket that has nothing to say
+  //
+  errno = ((err == SSL_ERROR_SYSCALL) && (savedErrno != 0) && (savedErrno != EAGAIN) && (savedErrno != EWOULDBLOCK))? savedErrno : EPROTO;
+  return -1;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestClientTlsStart - a TLS client on an existing connection, its handshake not begun
+//
+// The name of the server goes with the handshake (SNI) unless it is an address: RFC 6066 § 3 has no addresses there,
+// and there are servers that refuse them.
+//
+int corRestClientTlsStart(CorRestClientConn* conn)
+{
+  unsigned char address[16];
+
+  if (corRestClientTlsInit() != 0)
+    return -1;
+
+  SSL* ssl = SSL_new(sslCtx);
+  if (ssl == NULL)
+    return -1;
+
+  if ((inet_pton(AF_INET, conn->host, address) != 1) && (inet_pton(AF_INET6, conn->host, address) != 1))
+    SSL_set_tlsext_host_name(ssl, conn->host);
+
+  if (pinned || insecure)
+    SSL_set_verify(ssl, SSL_VERIFY_NONE, NULL);   // pinned: the pin decides, after the handshake - not the CA store, not the name
+  else
+  {
+    SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
+    SSL_set1_host(ssl, conn->host);
+  }
+
+  if (SSL_set_fd(ssl, conn->fd) != 1)
+  {
+    SSL_free(ssl);
+    return -1;
+  }
+
+  conn->ssl = ssl;
   return 0;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestClientTlsHandshake - the handshake, as far as it goes without a wait
+//
+int corRestClientTlsHandshake(CorRestClientConn* conn)
+{
+  SSL* ssl = (SSL*) conn->ssl;
+
+  ERR_clear_error();                              // SSL_get_error looks at the thread's queue: only this call's errors there
+  errno = 0;
+
+  int r = SSL_connect(ssl);
+
+  if (r == 1)
+  {
+    if ((pinned == false) || pinMatches(ssl))
+      return 0;
+    errno = EPROTO;
+    return -1;
+  }
+
+  int want = tlsWant(ssl, r);
+
+  if (want == 0)
+    errno = ECONNRESET;
+  return (want == 0)? -1 : want;
 }
 
 
@@ -149,133 +256,109 @@ int corRestClientTlsInit(void)
 //
 // corRestClientTlsConnect - Perform TLS handshake on an existing connection
 //
-static pthread_once_t tlsOnce = PTHREAD_ONCE_INIT;
-
-static void tlsInitOnce(void)
-{
-  corRestClientTlsInit();
-}
-
+// The socket is non-blocking: the handshake waits for it through corRestWaitFd - a poll() on a
+// thread, a yield inside a coroutine - as long as OpenSSL asks for more, and connectTimeoutMs in all.
+//
 int corRestClientTlsConnect(CorRestClientConn* conn)
 {
-  //
-  // The context made at the first TLS connection, whoever makes it: the single-request path initialised it
-  // itself, the multi engine (corRestClientMulti) never did - its TLS connections all failed in a process with
-  // no single request before (corCep: every https broker)
-  //
-  if (sslCtx == NULL)
-    pthread_once(&tlsOnce, tlsInitOnce);
-
-  if (sslCtx == NULL)
+  if (corRestClientTlsStart(conn) != 0)
     return -1;
 
-  SSL* ssl = SSL_new(sslCtx);
-  if (ssl == NULL)
-    return -1;
+  struct timespec start;
+  struct timespec now;
+  int             timeoutMs = (conn->connectTimeoutMs > 0)? conn->connectTimeoutMs : 10000;
+  int             want;
 
-  SSL_set_tlsext_host_name(ssl, conn->host);
-  if (pinned)
-    SSL_set_verify(ssl, SSL_VERIFY_NONE, NULL);   // the pin decides, after the handshake - not the CA store, not the name
-  else if (!insecure)
-    SSL_set1_host(ssl, conn->host);
+  clock_gettime(CLOCK_MONOTONIC, &start);
 
-  if (SSL_set_fd(ssl, conn->fd) != 1)
+  while ((want = corRestClientTlsHandshake(conn)) > 0)
   {
-    SSL_free(ssl);
-    return -1;
-  }
+    clock_gettime(CLOCK_MONOTONIC, &now);
 
-  //
-  // The socket is non-blocking: the handshake waits for it through corRestWaitFd - a poll() on a
-  // thread, a yield inside a coroutine - as long as OpenSSL asks for more
-  //
-  while (true)
-  {
-    int r = SSL_connect(ssl);
+    long long left = timeoutMs - ((now.tv_sec - start.tv_sec) * 1000LL + (now.tv_nsec - start.tv_nsec) / 1000000);
 
-    if (r == 1)
-      break;
-
-    int err = SSL_get_error(ssl, r);
-
-    if (((err != SSL_ERROR_WANT_READ) && (err != SSL_ERROR_WANT_WRITE)) ||
-        (corRestWaitFd(conn->fd, (err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT, 10000, NULL) <= 0))
+    if ((left <= 0) || (corRestWaitFd(conn->fd, want, (int) left, NULL) <= 0))
     {
-      SSL_free(ssl);
-      return -1;
+      errno = ETIMEDOUT;
+      want  = -1;
+      break;
     }
   }
 
-  if (pinned && !pinMatches(ssl))
-  {
-    SSL_free(ssl);
-    return -1;
-  }
+  if (want == 0)
+    return 0;
 
-  conn->ssl = ssl;
-
-  return 0;
+  SSL_free((SSL*) conn->ssl);
+  conn->ssl = NULL;
+  return -1;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// corRestClientTlsRead - Read from TLS connection
+// corRestClientTlsRead - Read from TLS connection: the bytes read, 0 at the end of the stream, -1 as read() (errno)
+//
+// 0 only when the peer has said that the stream ends. EAGAIN: nothing yet - wait for the socket to be readable.
 //
 int corRestClientTlsRead(CorRestClientConn* conn, char* buf, int len)
 {
   SSL* ssl = (SSL*)conn->ssl;
   if (ssl == NULL)
-    return -1;
-
-  //
-  // A non-blocking socket: OpenSSL may need more bytes (or to write some) before it has any to give -
-  // wait for that, and read again. 0 is the end of the stream only when the peer said so.
-  //
-  while (true)
   {
-    int r = SSL_read(ssl, buf, len);
-
-    if (r > 0)
-      return r;
-
-    int err = SSL_get_error(ssl, r);
-
-    if (err == SSL_ERROR_ZERO_RETURN)
-      return 0;
-
-    if (((err != SSL_ERROR_WANT_READ) && (err != SSL_ERROR_WANT_WRITE)) ||
-        (corRestWaitFd(conn->fd, (err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT, 30000, NULL) <= 0))
-      return -1;
+    errno = ENOTCONN;
+    return -1;
   }
+
+  ERR_clear_error();
+  errno = 0;
+
+  int r = SSL_read(ssl, buf, len);
+
+  if (r > 0)
+    return r;
+
+  int want = tlsWant(ssl, r);
+
+  if (want > 0)
+    errno = EAGAIN;
+
+  return (want == 0)? 0 : -1;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// corRestClientTlsWrite - Write to TLS connection
+// corRestClientTlsWrite - Write to TLS connection: the bytes written, or -1 as send() (errno)
+//
+// EAGAIN: no room - wait for the socket to be writable. The next call may come with the same bytes in another buffer.
 //
 int corRestClientTlsWrite(CorRestClientConn* conn, const char* buf, int len)
 {
   SSL* ssl = (SSL*)conn->ssl;
   if (ssl == NULL)
-    return -1;
-
-  while (true)
   {
-    int r = SSL_write(ssl, buf, len);
-
-    if (r > 0)
-      return r;
-
-    int err = SSL_get_error(ssl, r);
-
-    if (((err != SSL_ERROR_WANT_READ) && (err != SSL_ERROR_WANT_WRITE)) ||
-        (corRestWaitFd(conn->fd, (err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT, 30000, NULL) <= 0))
-      return -1;
+    errno = ENOTCONN;
+    return -1;
   }
+
+  ERR_clear_error();
+  errno = 0;
+
+  int r = SSL_write(ssl, buf, len);
+
+  if (r > 0)
+    return r;
+
+  int want = tlsWant(ssl, r);
+
+  if (want > 0)
+    errno = EAGAIN;
+  else if (want == 0)
+    errno = EPIPE;
+
+  return -1;
 }
 
 
@@ -301,7 +384,9 @@ void corRestClientTlsClose(CorRestClientConn* conn)
   if (ssl == NULL)
     return;
 
+  ERR_clear_error();
   SSL_shutdown(ssl);
+  ERR_clear_error();            // what a dead peer left there is nobody else's
   SSL_free(ssl);
   conn->ssl = NULL;
 }

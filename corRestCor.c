@@ -119,6 +119,7 @@ static int                 termCount    = 0;
 typedef struct CorConn
 {
   int           fd;
+  int           outFd;          // the same socket, for a coroutine that waits to write while another waits to read - -1: not needed yet
   CorBinTables  out;            // what this end has defined
   CorBinTables  in;             // the mirror of what the peer has defined
   bool          tables;         // both initialised
@@ -158,26 +159,38 @@ static bool ioWait(int fd, short events, int timeoutMs)
 
 // -----------------------------------------------------------------------------
 //
-// writeAll -
+// outWait - until there is room in the full send buffer, or timeoutMs passes
 //
-static bool writeAll(int fd, const void* p, int n, int timeoutMs)
+// A loop has one wait per descriptor (corCoLoopWait): a coroutine that waits to write on the descriptor another one
+// waits to read on would take its place, and that one never be woken. So it waits on a duplicate.
+//
+static bool outWait(CorConn* cP, int timeoutMs)
+{
+  if ((cP->outFd < 0) && (corCoCurrent() != NULL))
+    cP->outFd = fcntl(cP->fd, F_DUPFD_CLOEXEC, 0);
+
+  return ioWait((cP->outFd >= 0) ? cP->outFd : cP->fd, POLLOUT, timeoutMs);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// writeAll - timeoutMs: how long to wait for room in a full send buffer, each time
+//
+static bool writeAll(CorConn* connP, const void* p, int n, int timeoutMs)
 {
   const char* cP = p;
 
-  (void) timeoutMs;                                  // a full send buffer waits below (ioWait, POLLOUT) - client and server sockets are non-blocking
-
   while (n > 0)
   {
-    ssize_t w = send(fd, cP, n, MSG_NOSIGNAL);
+    ssize_t w = send(connP->fd, cP, n, MSG_NOSIGNAL);
     if (w < 0)
     {
       if (errno == EINTR)
         continue;
 
-      //
-      // A server socket is non-blocking: a full send buffer waits here, briefly - a v1 simplification
-      //
-      if (((errno == EAGAIN) || (errno == EWOULDBLOCK)) && (ioWait(fd, POLLOUT, 30000) == true))
+      if (((errno == EAGAIN) || (errno == EWOULDBLOCK)) && (outWait(connP, timeoutMs) == true))
         continue;
 
       return false;
@@ -265,11 +278,16 @@ static bool connRead(CorConn* cP, void* p, int n, int timeoutMs)
 //
 // frameSend - a tree, encoded with the connection's outgoing tables (or none, for HELLO)
 //
+// false: the frame is not out, or not all of it, or the tables are ahead of the peer's - the connection is of no more use
+//
 static bool frameSend(CorConn* cP, uint8_t type, uint32_t correlation, CorNode* treeP, int timeoutMs)
 {
   CorBinBuffer frame = { NULL, 0, 0 };
   bool         plain = (type == FRAME_HELLO) || (type == FRAME_HELLO_ACK);
   uint8_t      header[FRAME_HEADER_LEN] = { 0 };
+
+  if (treeP == NULL)                                   // no memory for it
+    return false;
 
   //
   // Header and tree in ONE buffer, so one send(): the header's length is patched in after the encoding
@@ -296,7 +314,7 @@ static bool frameSend(CorConn* cP, uint8_t type, uint32_t correlation, CorNode* 
   memcpy(&frame.buf[8],  &correlation, 4);             // little-endian, as the hosts are
   memcpy(&frame.buf[12], &bodyLen,     4);
 
-  bool ok = writeAll(cP->fd, frame.buf, frame.len, timeoutMs);
+  bool ok = writeAll(cP, frame.buf, frame.len, timeoutMs);
 
   free(frame.buf);
   return ok;
@@ -367,10 +385,15 @@ static bool tablesOpen(CorConn* cP, int peerNamespaces)
 {
   int preload = (peerNamespaces < namespaces) ? peerNamespaces : namespaces;
 
+  //
+  // Zeroed, so that connClose can release what there is of them, whatever fails
+  //
+  memset(&cP->out, 0, sizeof(cP->out));
+  memset(&cP->in,  0, sizeof(cP->in));
+  cP->tables = true;
+
   if ((corTreeBinTablesInit(&cP->out, NAMESPACES_MAX, NAMES_MAX) == false) || (corTreeBinTablesInit(&cP->in, NAMESPACES_MAX, NAMES_MAX) == false))
     return false;
-
-  cP->tables = true;
 
   return corTreeBinTablesPreload(&cP->out, namespaceV, preload) && corTreeBinTablesPreload(&cP->in, namespaceV, preload);
 }
@@ -385,9 +408,12 @@ static void connClose(CorConn* cP)
 {
   if (cP->fd >= 0)
     close(cP->fd);
-  cP->fd   = -1;
-  cP->rpos = 0;
-  cP->rlen = 0;
+  if (cP->outFd >= 0)
+    close(cP->outFd);
+  cP->fd    = -1;
+  cP->outFd = -1;
+  cP->rpos  = 0;
+  cP->rlen  = 0;
 
   if (cP->tables == true)
   {
@@ -401,17 +427,31 @@ static void connClose(CorConn* cP)
 
 // -----------------------------------------------------------------------------
 //
+// memberAdd - a member of an object of a frame; false: one of them could not be allocated
+//
+static bool memberAdd(CorNode* objectP, CorNode* memberP)
+{
+  if ((objectP == NULL) || (memberP == NULL))
+    return false;
+
+  corTreeChildAdd(objectP, memberP);
+  return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // helloTree - { "version": 1, "terms": N, "namespaces": M }
 //
 static CorNode* helloTree(CorAlloc* kaP)
 {
   CorNode* helloP = corTreeObject(kaP, NULL);
+  bool     ok     = (memberAdd(helloP, corTreeInteger(kaP, "version",    1))          == true) &&
+                    (memberAdd(helloP, corTreeInteger(kaP, "terms",      termCount))  == true) &&
+                    (memberAdd(helloP, corTreeInteger(kaP, "namespaces", namespaces)) == true);
 
-  corTreeChildAdd(helloP, corTreeInteger(kaP, "version",    1));
-  corTreeChildAdd(helloP, corTreeInteger(kaP, "terms",      termCount));
-  corTreeChildAdd(helloP, corTreeInteger(kaP, "namespaces", namespaces));
-
-  return helloP;
+  return (ok == true) ? helloP : NULL;
 }
 
 
@@ -493,7 +533,8 @@ typedef struct ServerConn
   char               kaBuf[2048];
   bool               dedicated;        // moved off the loops to a thread of its own (connDedicate)
   ServerReq*         firstReqP;        // ... and the request that moved it there
-  bool               dead;             // the socket is closed (the loop's reference dropped)
+  bool               dead;             // the socket is closed (the loop's reference dropped at the end of its round)
+  struct ServerConn* nextDead;         // the loop's list of those
   _Atomic int        refs;
   int                pending;          // requests started whose response is not queued yet (the loop's thread)
   CorBinBuffer       outQ;             // responses not yet written - the loop flushes it on EPOLLOUT
@@ -566,10 +607,16 @@ static void connUnref(ServerConn* scP)
 
 // -----------------------------------------------------------------------------
 //
-// connDie - the peer is gone, or spoke nonsense: the socket closed, the loop's reference dropped
+// connDie - the peer is gone, or spoke nonsense: the socket closed
 //
-// The requests still running keep the connection; their responses go nowhere.
+// The requests still running keep the connection; their responses go nowhere. Its string tables stay with it:
+// the names in the trees of those requests point into them.
 //
+// The loop's reference is dropped at the end of the loop's round (deadRelease): what epoll_wait gave the loop may
+// hold an event of this connection still.
+//
+static __thread ServerConn* deadP = NULL;
+
 static void connDie(ServerConn* scP)
 {
   if (scP->dead == true)
@@ -577,8 +624,21 @@ static void connDie(ServerConn* scP)
 
   scP->dead = true;
   epoll_ctl(scP->loopFd, EPOLL_CTL_DEL, scP->conn.fd, NULL);
-  connClose(&scP->conn);
-  connUnref(scP);
+  close(scP->conn.fd);
+  scP->conn.fd  = -1;
+  scP->nextDead = deadP;
+  deadP         = scP;
+}
+
+static void deadRelease(void)
+{
+  while (deadP != NULL)
+  {
+    ServerConn* scP = deadP;
+
+    deadP = scP->nextDead;
+    connUnref(scP);
+  }
 }
 
 
@@ -627,11 +687,14 @@ static void outFlush(ServerConn* scP)
 //
 // frameQueue - a frame, encoded at the end of the queue with the connection's tables, and flushed
 //
-// On the loop's thread only: the encoding order is the wire order.
+// On the loop's thread only: the encoding order is the wire order. false: no memory for it - or for the tree.
 //
 static bool frameQueue(ServerConn* scP, uint8_t type, uint32_t correlation, CorNode* treeP)
 {
   if (scP->dead == true)
+    return true;                                     // it goes nowhere
+
+  if (treeP == NULL)
     return false;
 
   CorBinBuffer* qP    = &scP->outQ;
@@ -735,9 +798,6 @@ static bool frameAssemble(ServerConn* scP, bool* deadP)
       if (scP->bodyHave == scP->bodyLen)
         return true;
     }
-
-    if ((scP->hdrHave == FRAME_HEADER_LEN) && (scP->bodyHave == scP->bodyLen))
-      return true;                                   // an empty tree - never sent, but not an error
 
     //
     // Then the socket - a large remainder straight into the frame
@@ -875,6 +935,47 @@ static void requestFinish(CorRestState* stateP)
 
 // -----------------------------------------------------------------------------
 //
+// responseTree - the bound request's response as a frame's tree; NULL: out of memory
+//
+static CorNode* responseTree(void)
+{
+  CorNode*         responseP = corTreeObject(corRest.kallocP, NULL);
+  CorNode*         outHdrP   = corTreeObject(corRest.kallocP, "headers");
+  CorRestKeyValue  hv[64];
+  int              hc        = corRestResponseHeaderVBuild(hv, 64);
+
+  if (memberAdd(responseP, corTreeInteger(corRest.kallocP, "status", corRest.out.httpStatusCode)) == false)
+    return NULL;
+
+  for (int i = 0; i < hc; i++)
+  {
+    if (memberAdd(outHdrP, corTreeString(corRest.kallocP, hv[i].key, (hv[i].value != NULL) ? hv[i].value : "")) == false)
+      return NULL;
+  }
+
+  if (memberAdd(responseP, outHdrP) == false)
+    return NULL;
+
+  if (corRest.out.responseTree != NULL)
+  {
+    CorNode* treeP = corRest.out.responseTree;
+
+    treeP->name = (char*) "body";
+    corTreeChildAdd(responseP, treeP);
+  }
+  else if ((corRest.out.payload != NULL) && (corRest.out.payloadSize > 0))
+  {
+    if (memberAdd(responseP, corTreeString(corRest.kallocP, "text", corRest.out.payload)) == false)
+      return NULL;
+  }
+
+  return responseP;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // requestRespond - the response, as the tree the service routine built; then the finish
 //
 // onLoop: called on the event loop (inline, or a coroutine of it) - the response is queued there. Else
@@ -890,37 +991,23 @@ static void requestRespond(CorRestState* stateP, bool onLoop)
 
   corRestP = stateP;
 
-  CorNode*         responseP = corTreeObject(corRest.kallocP, NULL);
-  CorNode*         outHdrP   = corTreeObject(corRest.kallocP, "headers");
-  CorRestKeyValue  hv[64];
-  int              hc        = corRestResponseHeaderVBuild(hv, 64);
-
-  corTreeChildAdd(responseP, corTreeInteger(corRest.kallocP, "status", corRest.out.httpStatusCode));
-
-  for (int i = 0; i < hc; i++)
-    corTreeChildAdd(outHdrP, corTreeString(corRest.kallocP, hv[i].key, hv[i].value));
-  corTreeChildAdd(responseP, outHdrP);
-
-  if (corRest.out.responseTree != NULL)
-  {
-    CorNode* treeP = corRest.out.responseTree;
-
-    treeP->name = (char*) "body";
-    treeP->next = NULL;
-    corTreeChildAdd(responseP, treeP);
-  }
-  else if ((corRest.out.payload != NULL) && (corRest.out.payloadSize > 0))
-    corTreeChildAdd(responseP, corTreeString(corRest.kallocP, "text", corRest.out.payload));
+  CorNode* responseP = responseTree();
 
   if (scP->dedicated == true)
   {
     if (frameSend(&scP->conn, FRAME_RESPONSE, reqP->correlation, responseP, 30000) == false)
-      COR_W("cor:// %s: the response could not be sent", scP->conn.peer);
+    {
+      COR_W("cor:// %s: the response could not be sent - closing", scP->conn.peer);
+      shutdown(scP->conn.fd, SHUT_RDWR);             // the connection's thread finds it closed
+    }
   }
   else
   {
-    if ((frameQueue(scP, FRAME_RESPONSE, reqP->correlation, responseP) == false) && (scP->dead == false))
-      COR_W("cor:// %s: the response could not be encoded", scP->conn.peer);
+    if (frameQueue(scP, FRAME_RESPONSE, reqP->correlation, responseP) == false)
+    {
+      COR_W("cor:// %s: no memory for the response - closing", scP->conn.peer);
+      connDie(scP);
+    }
     scP->pending -= 1;
   }
 
@@ -945,10 +1032,12 @@ static void requestRespond(CorRestState* stateP, bool onLoop)
       return;
   }
 
-  stateP->asyncFinishing = true;
-  stateP->finishF        = requestFinish;
-  corRestP               = NULL;
-  corRestAsyncEnqueue(stateP);
+  stateP->finishF = requestFinish;
+
+  if (corRestAsyncFinish(stateP) == false)           // the worker pool is down: corRestStop
+    requestFinish(stateP);
+
+  corRestP = NULL;
 }
 
 
@@ -1070,6 +1159,8 @@ static void* dedicatedThread(void* arg)
 // connection with nothing else in flight can move: its other requests' responses are the loop's to
 // write.
 //
+// false: no thread to be had - the connection is the loop's still.
+//
 static bool connDedicate(ServerConn* scP, ServerReq* reqP)
 {
   epoll_ctl(scP->loopFd, EPOLL_CTL_DEL, scP->conn.fd, NULL);
@@ -1085,7 +1176,19 @@ static bool connDedicate(ServerConn* scP, ServerReq* reqP)
   int r = pthread_create(&tid, &attr, dedicatedThread, scP);
   pthread_attr_destroy(&attr);
 
-  return (r == 0);
+  if (r == 0)
+    return true;
+
+  COR_W("cor:// %s: no thread for the connection (%s)", scP->conn.peer, strerror(r));
+
+  struct epoll_event ev;
+
+  ev.events      = EPOLLIN | EPOLLRDHUP;
+  ev.data.ptr    = scP;
+  scP->dedicated = false;
+  fcntl(scP->conn.fd, F_SETFL, fcntl(scP->conn.fd, F_GETFL, 0) | O_NONBLOCK);
+  epoll_ctl(scP->loopFd, EPOLL_CTL_ADD, scP->conn.fd, &ev);
+  return false;
 }
 
 
@@ -1133,6 +1236,15 @@ static bool requestStart(ServerConn* scP, char* body, uint32_t bodyLen, uint32_t
 
   corRestP = stateP;
   corRestStateInit(reqP, pathP->value.s, verbP->value.s);
+
+  if (corRest.in.urlPath == NULL)                    // out of memory
+  {
+    corRestStateRelease();
+    free(stateP);
+    corRestP = NULL;
+    reqRelease(reqP);
+    return false;
+  }
 
   //
   // The request's time, as each HTTP backend sets it: createdAt/modifiedAt, TRoE and notification times
@@ -1208,8 +1320,12 @@ static bool requestStart(ServerConn* scP, char* body, uint32_t bodyLen, uint32_t
 
     if ((scP->pending == 1) && (scP->outQ.len == 0))
     {
-      scP->pending = 0;
-      return connDedicate(scP, reqP);
+      scP->pending = 0;                              // the connection may be its thread's from here on
+
+      if (connDedicate(scP, reqP) == true)
+        return true;
+
+      scP->pending = 1;
     }
 
     corRestP = stateP;
@@ -1284,12 +1400,22 @@ static void connInput(ServerConn* scP)
       continue;
     }
 
+    if (scP->hdr[4] != FRAME_REQUEST)
+    {
+      COR_W("cor:// %s: unexpected frame type %d - closing", scP->conn.peer, scP->hdr[4]);
+      connDie(scP);
+      return;
+    }
+
     uint32_t len;
     uint32_t correlation;
     char*    body = frameTake(scP, &len, &correlation);
 
     if (requestStart(scP, body, len, correlation) == false)
       connDie(scP);
+
+    if (scP->dedicated == true)                      // its thread's now
+      return;
 
     //
     // On only with bytes already buffered: what has not been read yet, the (level-triggered) epoll
@@ -1344,6 +1470,7 @@ static void* serverLoop(void* arg)
     }
 
     corCoLoopExpire();
+    deadRelease();
   }
 
   return NULL;
@@ -1371,8 +1498,14 @@ static void* listener(void* arg)
 
     if (fd < 0)
     {
-      if (errno != EINTR)
-        COR_E("cor:// accept failed: %s", strerror(errno));
+      if (errno == EINTR)
+        continue;
+
+      //
+      // Out of descriptors, say: that lasts, and the connection waits - so the next accept fails at once
+      //
+      COR_E("cor:// accept failed: %s", strerror(errno));
+      usleep(100000);
       continue;
     }
 
@@ -1390,9 +1523,10 @@ static void* listener(void* arg)
 
     char host[64], port[16];
 
-    scP->conn.fd = fd;
-    scP->loopFd  = loopFdV[nextLoop];
-    nextLoop     = (nextLoop + 1) % loops;
+    scP->conn.fd    = fd;
+    scP->conn.outFd = -1;
+    scP->loopFd     = loopFdV[nextLoop];
+    nextLoop        = (nextLoop + 1) % loops;
     corAllocBufferInit(&scP->ka, scP->kaBuf, sizeof(scP->kaBuf), 4096, NULL, "cor:// connection");
     atomic_init(&scP->refs, 1);                      // the loop's
     atomic_init(&scP->spare, NULL);
@@ -1447,7 +1581,6 @@ bool corRestCorListen(unsigned short port, int loopCount)
 
   loops = (loopCount < 1) ? 1 : (loopCount > 16) ? 16 : loopCount;
 
-
   for (int i = 0; i < loops; i++)
   {
     pthread_t tid;
@@ -1455,6 +1588,9 @@ bool corRestCorListen(unsigned short port, int loopCount)
     if (((loopFdV[i] = epoll_create1(0)) < 0) || (pthread_create(&tid, NULL, serverLoop, (void*) (intptr_t) loopFdV[i]) != 0))
     {
       COR_E("cor:// cannot start event loop %d", i);
+      if (loopFdV[i] >= 0)
+        close(loopFdV[i]);
+      close(fd);
       return false;
     }
     pthread_detach(tid);
@@ -1519,6 +1655,12 @@ typedef struct MuxConn
   bool                    reading;                   // the read turn is taken (also: connecting)
   Waiter*                 writers;
   bool                    temporary;                 // made for one call - closed and freed after it
+  uint8_t                 hdr[FRAME_HEADER_LEN];     // the frame being read: what has come of it stays here while its reader waits - or gives up
+  int                     hdrHave;
+  char*                   body;
+  uint32_t                bodyLen;
+  uint32_t                bodyHave;
+  struct CorRestCorCall*  bodyCallP;                 // the call it answers, the body in its memory - NULL: nobody waits for it, the body is malloc'd
 } MuxConn;
 
 struct CorRestCorCall
@@ -1541,6 +1683,36 @@ struct CorRestCorCall
 // thread would otherwise pay for eight of them in thread-local storage, cor:// or not
 //
 static __thread MuxConn* clientConnV[CLIENT_CONNS_MAX];
+
+
+
+// -----------------------------------------------------------------------------
+//
+// frameForget - nothing of a frame has been read
+//
+static void frameForget(MuxConn* mP)
+{
+  if ((mP->body != NULL) && (mP->bodyCallP == NULL))
+    free(mP->body);
+
+  mP->body      = NULL;
+  mP->bodyCallP = NULL;
+  mP->hdrHave   = 0;
+  mP->bodyLen   = 0;
+  mP->bodyHave  = 0;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// muxClose - the connection closed, and what was read of a frame forgotten
+//
+static void muxClose(MuxConn* mP)
+{
+  frameForget(mP);
+  connClose(&mP->conn);
+}
 
 
 
@@ -1569,7 +1741,7 @@ static void clientConnsRelease(void* unused)
     if (mP == NULL)
       continue;
 
-    connClose(&mP->conn);
+    muxClose(mP);
     free(mP);
     clientConnV[i] = NULL;
   }
@@ -1598,25 +1770,35 @@ static long long nowMs(void)
 
 // -----------------------------------------------------------------------------
 //
-// authority - host and port out of cor://host:port[/...]
+// authority - host and port out of cor://host:port[/...], cor://[address]:port[/...]
 //
 static bool authority(const char* url, char* host, int hostSize, char* port, int portSize)
 {
   if (strncmp(url, "cor://", 6) != 0)
     return false;
 
-  const char* hP    = &url[6];
-  const char* endP  = strchr(hP, '/');
-  int         len   = (endP != NULL) ? (int) (endP - hP) : (int) strlen(hP);
-  const char* colon = memchr(hP, ':', len);
+  const char* hP      = &url[6];
+  const char* endP    = &hP[strcspn(hP, "/?#")];
+  bool        literal = (hP[0] == '[');              // an IPv6 address: RFC 3986 § 3.2.2
+  const char* hostEnd = memchr(hP, (literal == true) ? ']' : ':', endP - hP);
+  const char* colon   = ((literal == true) && (hostEnd != NULL)) ? hostEnd + 1 : hostEnd;
 
-  if ((colon == NULL) || (colon == hP) || (colon - hP >= hostSize) || (len - (colon - hP) - 1 >= portSize) || (len - (colon - hP) - 1 <= 0))
+  if ((colon == NULL) || (*colon != ':'))
     return false;
 
-  memcpy(host, hP, colon - hP);
-  host[colon - hP] = 0;
-  memcpy(port, colon + 1, len - (colon - hP) - 1);
-  port[len - (colon - hP) - 1] = 0;
+  if (literal == true)
+    hP += 1;
+
+  int hostLen = (int) (hostEnd - hP);
+  int portLen = (int) (endP - colon) - 1;
+
+  if ((hostLen <= 0) || (hostLen >= hostSize) || (portLen <= 0) || (portLen >= portSize))
+    return false;
+
+  memcpy(host, hP, hostLen);
+  host[hostLen] = 0;
+  memcpy(port, colon + 1, portLen);
+  port[portLen] = 0;
 
   return true;
 }
@@ -1702,6 +1884,7 @@ static bool clientConnect(CorConn* cP, const char* host, const char* port, int t
   bool     ok             = false;
 
   corAllocBufferInit(&ka, kaBuf, sizeof(kaBuf), 4096, NULL, "cor:// hello");
+  *errorP = "the cor:// HELLO could not be sent";
 
   if ((frameSend(cP, FRAME_HELLO, 0, helloTree(&ka), timeoutMs) == true) &&
       (frameRecv(cP, &type, &correlation, &buf, &len, &ka, timeoutMs, errorP) == true))
@@ -1711,8 +1894,8 @@ static bool clientConnect(CorConn* cP, const char* host, const char* port, int t
 
     if (why != NULL)
       *errorP = why;
-    else
-      ok = tablesOpen(cP, peerNamespaces);
+    else if ((ok = tablesOpen(cP, peerNamespaces)) == false)
+      *errorP = "out of memory";
   }
 
   corAllocBufferReset(&ka, false);
@@ -1770,7 +1953,7 @@ static void callDone(CorRestCorCall* callP, CorNode* treeP, const char* error)
 //
 static void muxFail(MuxConn* mP, const char* error)
 {
-  connClose(&mP->conn);
+  muxClose(mP);
 
   while (mP->calls != NULL)
     callDone(mP->calls, NULL, error);
@@ -1799,6 +1982,18 @@ static bool writeTurn(MuxConn* mP)
     CorRestState* savedP = corRestP;
     corCoLoopPark(&w.park, -1);
     corRestP = savedP;
+
+    //
+    // Woken by writeTurnRelease it is off the list; by the loop, which is stopping, it is not
+    //
+    for (Waiter** pP = &mP->writers; *pP != NULL; pP = &(*pP)->next)
+    {
+      if (*pP == &w)
+      {
+        *pP = w.next;
+        break;
+      }
+    }
   }
 
   mP->writing = true;
@@ -1869,6 +2064,7 @@ static MuxConn* muxGet(const char* host, const char* port, int timeoutMs, bool* 
       if ((freeP == NULL) && ((cP = calloc(1, sizeof(MuxConn))) != NULL))
       {
         cP->conn.fd    = -1;
+        cP->conn.outFd = -1;
         clientConnV[i] = cP;
         freeP          = cP;
 
@@ -1898,6 +2094,12 @@ static MuxConn* muxGet(const char* host, const char* port, int timeoutMs, bool* 
       return NULL;
     }
 
+    if (strcmp(mP->conn.peer, key) != 0)             // another peer's by now, its place taken while this one waited: from the start
+    {
+      writeTurnRelease(mP);
+      return muxGet(host, port, timeoutMs, reusedP, errorP);
+    }
+
     if (mP->conn.fd >= 0)                            // connected - by the coroutine whose turn it was, perhaps
     {
       *reusedP = true;
@@ -1914,7 +2116,7 @@ static MuxConn* muxGet(const char* host, const char* port, int timeoutMs, bool* 
   else if ((freeP == NULL) && (idleP != NULL))
   {
     freeP = idleP;
-    connClose(&freeP->conn);
+    muxClose(freeP);
   }
 
   if (freeP == NULL)                                 // a connection for this call only
@@ -1924,8 +2126,9 @@ static MuxConn* muxGet(const char* host, const char* port, int timeoutMs, bool* 
       *errorP = "out of memory";
       return NULL;
     }
-    freeP->conn.fd   = -1;
-    freeP->temporary = true;
+    freeP->conn.fd    = -1;
+    freeP->conn.outFd = -1;
+    freeP->temporary  = true;
   }
 
   //
@@ -1957,19 +2160,25 @@ static MuxConn* muxGet(const char* host, const char* port, int timeoutMs, bool* 
 
 // -----------------------------------------------------------------------------
 //
-// requestTree - { verb, path, headers, body }
+// requestTree - { verb, path, headers, body }; NULL: out of memory
 //
 static CorNode* requestTree(CorAlloc* kaP, CorRestVerb verb, const char* pathAndQuery, CorRestKeyValue* headerV, int headerCount, CorNode* bodyP)
 {
   CorNode* reqP = corTreeObject(kaP, NULL);
   CorNode* hdrP = corTreeObject(kaP, "headers");
 
-  corTreeChildAdd(reqP, corTreeString(kaP, "verb", corRestVerbToString(verb)));
-  corTreeChildAdd(reqP, corTreeString(kaP, "path", pathAndQuery));
+  if ((memberAdd(reqP, corTreeString(kaP, "verb", corRestVerbToString(verb))) == false) ||
+      (memberAdd(reqP, corTreeString(kaP, "path", pathAndQuery))              == false))
+    return NULL;
 
   for (int i = 0; i < headerCount; i++)
-    corTreeChildAdd(hdrP, corTreeString(kaP, headerV[i].key, headerV[i].value));
-  corTreeChildAdd(reqP, hdrP);
+  {
+    if (memberAdd(hdrP, corTreeString(kaP, headerV[i].key, (headerV[i].value != NULL) ? headerV[i].value : "")) == false)
+      return NULL;
+  }
+
+  if (memberAdd(reqP, hdrP) == false)
+    return NULL;
 
   if (bodyP != NULL)
   {
@@ -2057,7 +2266,10 @@ CorRestCorCall* corRestCorStart(const char*       url,
   // Sent - on the thread's connection to the peer. One the peer dropped since its last use (a restart)
   // fails on the write: that one is retried once, on a fresh connection.
   //
-  for (int attempt = 0; attempt < 2; attempt++)
+  if (reqP == NULL)
+    *errorP = "out of memory";
+
+  for (int attempt = 0; (attempt < 2) && (reqP != NULL); attempt++)
   {
     bool     reused = false;
     MuxConn* mP     = muxGet(host, port, timeoutMs, &reused, errorP);
@@ -2112,26 +2324,16 @@ CorRestCorCall* corRestCorStart(const char*       url,
 
 // -----------------------------------------------------------------------------
 //
-// readFrame - the read turn's work: one frame off the connection, decoded, handed to its call
+// frameStart - a frame's header is in: checked, and memory for its body
 //
-// Returns false when the connection is broken (and fails it).
-//
-static bool readFrame(MuxConn* mP)
+static bool frameStart(MuxConn* mP)
 {
-  uint8_t  hdr[FRAME_HEADER_LEN];
   uint32_t correlation;
-  uint32_t len;
 
-  if (connRead(&mP->conn, hdr, FRAME_HEADER_LEN, 30000) == false)
-  {
-    muxFail(mP, (errno == ETIMEDOUT) ? "timed out" : "connection closed");
-    return false;
-  }
+  memcpy(&correlation, &mP->hdr[8],  4);
+  memcpy(&mP->bodyLen, &mP->hdr[12], 4);
 
-  memcpy(&correlation, &hdr[8],  4);
-  memcpy(&len,         &hdr[12], 4);
-
-  if ((memcmp(hdr, frameMagic, 4) != 0) || (hdr[4] != FRAME_RESPONSE) || (len > FRAME_MAX))
+  if ((memcmp(mP->hdr, frameMagic, 4) != 0) || (mP->hdr[4] != FRAME_RESPONSE) || (mP->bodyLen > FRAME_MAX))
   {
     muxFail(mP, "unexpected frame in answer");
     return false;
@@ -2142,39 +2344,179 @@ static bool readFrame(MuxConn* mP)
   while ((callP != NULL) && (callP->correlation != correlation))
     callP = callP->next;
 
-  //
-  // Its call's memory - or, for a call nobody waits for any more, a scratch buffer: decoded all the
-  // same, the tables need it
-  //
-  CorAlloc  scratch;
-  char      scratchBuf[4096];
-  CorAlloc* kaP = (callP != NULL) ? callP->respAllocP : &scratch;
+  mP->bodyCallP = callP;
+  mP->body      = (callP != NULL) ? corAlloc(callP->respAllocP, mP->bodyLen + 1) : malloc(mP->bodyLen + 1);
+
+  if (mP->body == NULL)
+  {
+    muxFail(mP, "out of memory");
+    return false;
+  }
+
+  return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// namesOwn - the names that point into the connection's string table, copied: the tree outlives the connection
+//
+static bool namesOwn(CorNode* containerP, const char* buf, uint32_t len, CorAlloc* kaP)
+{
+  for (CorNode* nodeP = containerP->value.head; nodeP != NULL; nodeP = nodeP->next)
+  {
+    const char* name = nodeP->name;
+
+    if ((name != NULL) && (nodeP->termId == 0) && ((name < buf) || (name > &buf[len])))
+    {
+      if ((nodeP->name = corAllocStrdup(kaP, name)) == NULL)
+        return false;
+    }
+
+    if (((nodeP->type == CorObject) || (nodeP->type == CorArray)) && (namesOwn(nodeP, buf, len, kaP) == false))
+      return false;
+  }
+
+  return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// frameEnd - a frame is in: decoded, and handed to its call
+//
+// One for a call that nobody waits for any more is decoded all the same, the tables need it - and then dropped.
+//
+static void frameEnd(MuxConn* mP)
+{
+  CorRestCorCall* callP = mP->bodyCallP;
+  CorAlloc        scratch;
+  char            scratchBuf[4096];
+  CorAlloc*       kaP   = (callP != NULL) ? callP->respAllocP : &scratch;
+  const char*     error = NULL;
 
   if (callP == NULL)
     corAllocBufferInit(&scratch, scratchBuf, sizeof(scratchBuf), 64 * 1024, NULL, "cor:// late response");
 
-  char*       buf   = (char*) corAlloc(kaP, len + 1);
-  const char* error = "out of memory";
-  CorNode*    treeP = NULL;
+  CorNode* treeP = corTreeBinDecode(mP->body, (int) mP->bodyLen, codecP, &mP->conn.in, kaP, &error);
 
-  if ((buf != NULL) && (connRead(&mP->conn, buf, (int) len, 30000) == true))
-    treeP = corTreeBinDecode(buf, (int) len, codecP, &mP->conn.in, kaP, &error);
-  else if (buf != NULL)
-    error = "connection closed";
+  if ((treeP != NULL) && (callP != NULL) && ((treeP->type == CorObject) || (treeP->type == CorArray)) && (namesOwn(treeP, mP->body, mP->bodyLen, kaP) == false))
+  {
+    treeP = NULL;
+    error = "out of memory";
+  }
 
   if (callP == NULL)
     corAllocBufferReset(&scratch, false);
 
-  if ((buf == NULL) || (treeP == NULL))
-  {
+  frameForget(mP);
+
+  if (treeP == NULL)
     muxFail(mP, error);                              // the tables can no longer be trusted
-    return false;
+  else if (callP != NULL)
+    callDone(callP, treeP, NULL);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// readFrame - the read turn's work: what the connection has, up to the end of a frame - no waiting
+//
+// A frame that is not all there yet goes on where it was the next time - with another reader, perhaps.
+//
+static void readFrame(MuxConn* mP)
+{
+  CorConn* cP = &mP->conn;
+
+  while ((mP->hdrHave < FRAME_HEADER_LEN) || (mP->bodyHave < mP->bodyLen))
+  {
+    bool     inHeader = (mP->hdrHave < FRAME_HEADER_LEN);
+    char*    toP      = (inHeader == true) ? (char*) &mP->hdr[mP->hdrHave]    : &mP->body[mP->bodyHave];
+    uint32_t want     = (inHeader == true) ? FRAME_HEADER_LEN - mP->hdrHave : mP->bodyLen - mP->bodyHave;
+    uint32_t n        = cP->rlen - cP->rpos;
+
+    if (n > 0)
+    {
+      if (n > want)
+        n = want;
+
+      memcpy(toP, &cP->rbuf[cP->rpos], n);
+      cP->rpos += n;
+    }
+    else
+    {
+      //
+      // A large remainder goes straight to its destination; anything else through the buffer
+      //
+      bool    direct = (want >= sizeof(cP->rbuf));
+      ssize_t r      = (direct == true) ? read(cP->fd, toP, want) : read(cP->fd, cP->rbuf, sizeof(cP->rbuf));
+
+      if (r <= 0)
+      {
+        if ((r < 0) && (errno == EINTR))
+          continue;
+        if ((r < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK)))
+          return;
+
+        muxFail(mP, (mP->hdrHave == 0) ? "connection closed" : "connection closed in the middle of a frame");
+        return;
+      }
+
+      if (direct == false)
+      {
+        cP->rpos = 0;
+        cP->rlen = (int) r;
+        continue;
+      }
+
+      n = (uint32_t) r;
+    }
+
+    if (inHeader == false)
+      mP->bodyHave += n;
+    else
+    {
+      mP->hdrHave += n;
+      if ((mP->hdrHave == FRAME_HEADER_LEN) && (frameStart(mP) == false))
+        return;
+    }
   }
 
-  if (callP != NULL)
-    callDone(callP, treeP, NULL);
+  frameEnd(mP);
+}
 
-  return true;
+
+
+// -----------------------------------------------------------------------------
+//
+// callForget - a call whose time is up: the response, if it comes, is dropped
+//
+static void callForget(CorRestCorCall* callP)
+{
+  MuxConn* mP = callP->mP;
+
+  callUnlink(callP);
+  callP->error = "timed out";
+
+  if ((mP->body == NULL) || (mP->bodyCallP != callP))
+    return;
+
+  //
+  // A part of it is in already, in the call's memory: moved
+  //
+  char* body = (char*) malloc(mP->bodyLen + 1);
+
+  if (body != NULL)
+    memcpy(body, mP->body, mP->bodyHave);
+
+  mP->bodyCallP = NULL;
+  mP->body      = body;
+
+  if (body == NULL)
+    muxFail(mP, "out of memory");
 }
 
 
@@ -2273,8 +2615,7 @@ bool corRestCorWait(CorRestCorCall* callP, CorRestCorResponse* respP, const char
     }
 
     //
-    // The read turn: wait for the connection to have something - with nothing consumed, a timeout
-    // here leaves it whole - then one frame
+    // The read turn: wait for the connection to have something, then what there is of a frame
     //
     mP->reading = true;
 
@@ -2294,21 +2635,6 @@ bool corRestCorWait(CorRestCorCall* callP, CorRestCorResponse* respP, const char
       break;
     }
 
-    //
-    // Ready: the bytes into the buffer now - connRead would otherwise find it empty and wait a second time
-    // for what is already there (an epoll_ctl and a round of the loop, per response)
-    //
-    if ((ready == true) && (mP->conn.rpos >= mP->conn.rlen))
-    {
-      ssize_t r = read(mP->conn.fd, mP->conn.rbuf, sizeof(mP->conn.rbuf));
-
-      if (r > 0)
-      {
-        mP->conn.rpos = 0;
-        mP->conn.rlen = (int) r;
-      }
-    }
-
     if (ready == true)
       readFrame(mP);
 
@@ -2317,11 +2643,8 @@ bool corRestCorWait(CorRestCorCall* callP, CorRestCorResponse* respP, const char
     corRestP    = savedP;
   }
 
-  if (callP->done == false)                          // timed out: the response, if it comes, is dropped
-  {
-    callUnlink(callP);
-    callP->error = "timed out";
-  }
+  if (callP->done == false)
+    callForget(callP);
 
   readTurnHandOff(mP);                               // another call that waits takes the read turn
 
@@ -2337,7 +2660,7 @@ bool corRestCorWait(CorRestCorCall* callP, CorRestCorResponse* respP, const char
 
   if ((mP->temporary == true) && (mP->calls == NULL))
   {
-    connClose(&mP->conn);
+    muxClose(mP);
     free(mP);
   }
 

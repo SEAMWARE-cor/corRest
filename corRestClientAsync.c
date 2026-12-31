@@ -12,9 +12,9 @@
 #include <stdint.h>                              // uint64_t, uintptr_t
 #include <unistd.h>                              // read, close
 #include <errno.h>                               // errno, EINTR
+#include <time.h>                                // time
 #include <pthread.h>                             // pthread_*
 #include <poll.h>                                // POLLIN
-#include <time.h>                                // clock_gettime, struct timespec
 
 #include "corBase/corLinux.h"                    // epoll_create1, epoll_ctl, epoll_wait, eventfd, corEventfdSignal (macOS: kqueue, a pipe)
 #include "corBase/corCo.h"                       // corCoCreate
@@ -76,6 +76,7 @@ typedef struct AsyncLoop
   AsyncJob*        head;                         // handed over, not yet started
   AsyncJob*        tail;
   int              outstanding;                  // handed over and not finished (waiting + on their way)
+  int              senders;                      // threads inside corRestClientAsyncSend with this loop: it is not freed under them
   int              running;                      // on their way (a coroutine each) - the loop's thread only
   AsyncJob*        readyHead;                    // a key's next, ready to start - the loop's thread only
   AsyncJob*        readyTail;
@@ -83,7 +84,7 @@ typedef struct AsyncLoop
   bool             stopping;
   bool             local;                        // no thread of its own: a coroutine of an event loop (corRestClientAsyncInitLocal)
   bool             attached;                     // local: its event loop has started it (corRestClientAsyncHere)
-  bool             ended;                        // local: its coroutine has ended - nothing more is started
+  bool             ended;                        // its coroutine (local) or its thread has ended - nothing more is started
   struct RoomWait* roomHead;                     // local: the coroutines of its loop parked for room, first come first
   struct RoomWait* roomTail;
 } AsyncLoop;
@@ -245,7 +246,7 @@ static void jobRun(void* arg)
   }
   else
     lP->outstanding -= 1;
-  bool waiting = (lP->head != NULL);
+  bool wake = (ready == true) || (lP->head != NULL) || (lP->stopping == true);
   pthread_cond_signal(&lP->room);
   pthread_mutex_unlock(&lP->mutex);
 
@@ -257,7 +258,7 @@ static void jobRun(void* arg)
     corCoLoopWake(handle);
   }
 
-  if ((waiting == true) || (ready == true))      // room for one more on its way: the loop starts it
+  if (wake == true)                              // room for one more on its way: the loop starts it; or it was the last
     corEventfdSignal(lP->wakeFd);
 }
 
@@ -370,6 +371,7 @@ static void* loopThread(void* arg)
 {
   AsyncLoop*          lP = (AsyncLoop*) arg;
   struct epoll_event  evV[64];
+  time_t              sweptAt = 0;
 
   corRestCoLoopInit(lP->epollFd);
 
@@ -381,6 +383,11 @@ static void* loopThread(void* arg)
     if ((n < 0) && (errno != EINTR))
     {
       COR_E("async client loop: epoll_wait: %s", strerror(errno));
+
+      pthread_mutex_lock(&lP->mutex);
+      lP->ended = true;
+      pthread_cond_broadcast(&lP->room);
+      pthread_mutex_unlock(&lP->mutex);
       break;
     }
 
@@ -397,6 +404,12 @@ static void* loopThread(void* arg)
 
     corCoLoopExpire();
 
+    if ((lP == loopV) && (time(NULL) != sweptAt))        // one of the threads, once a second
+    {
+      sweptAt = time(NULL);
+      corRestClientPoolSweep();
+    }
+
     pthread_mutex_lock(&lP->mutex);
     bool done = (lP->stopping == true) && (lP->outstanding == 0);
     pthread_mutex_unlock(&lP->mutex);
@@ -412,6 +425,55 @@ static void* loopThread(void* arg)
 
 // -----------------------------------------------------------------------------
 //
+// loopSetup - one thread of the sender started: 0, or -1 and nothing of it left
+//
+static int loopSetup(AsyncLoop* lP)
+{
+  const char* what = "epoll_create1";
+
+  lP->wakeFd  = -1;
+  lP->epollFd = epoll_create1(EPOLL_CLOEXEC);
+
+  if (lP->epollFd >= 0)
+  {
+    what       = "eventfd";
+    lP->wakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  }
+
+  if (lP->wakeFd >= 0)
+  {
+    struct epoll_event ev;
+
+    memset(&ev, 0, sizeof(ev));
+    ev.events   = EPOLLIN;
+    ev.data.ptr = lP;                            // untagged: the loop's own (corCoLoop tags the coroutines')
+
+    what = "epoll_ctl";
+    if (epoll_ctl(lP->epollFd, EPOLL_CTL_ADD, lP->wakeFd, &ev) == 0)
+    {
+      pthread_mutex_init(&lP->mutex, NULL);
+      pthread_cond_init(&lP->room, NULL);
+
+      errno = pthread_create(&lP->tid, NULL, loopThread, lP);
+      if (errno == 0)
+        return 0;
+      what = "pthread_create";
+    }
+  }
+
+  COR_E("async client: %s: %s", what, strerror(errno));
+
+  if (lP->wakeFd >= 0)
+    corEventfdClose(lP->wakeFd);
+  if (lP->epollFd >= 0)
+    close(lP->epollFd);
+  return -1;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // corRestClientAsyncInit -
 //
 int corRestClientAsyncInit(int threadN, int inFlightMaxArg, int queueMaxArg)
@@ -420,44 +482,17 @@ int corRestClientAsyncInit(int threadN, int inFlightMaxArg, int queueMaxArg)
     return -1;
 
   inFlightMax = inFlightMaxArg;
+  queueMax    = queueMaxArg;
 
   loopV = (AsyncLoop*) calloc(threadN, sizeof(AsyncLoop));
   if (loopV == NULL)
     return -1;
 
-  queueMax = queueMaxArg;
-
   for (int ix = 0; ix < threadN; ix++)
   {
-    AsyncLoop* lP = &loopV[ix];
-
-    lP->epollFd = epoll_create1(EPOLL_CLOEXEC);
-    lP->wakeFd  = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-
-    if ((lP->epollFd < 0) || (lP->wakeFd < 0))
+    if (loopSetup(&loopV[ix]) != 0)
     {
-      COR_E("async client: epoll/eventfd: %s", strerror(errno));
-      return -1;
-    }
-
-    struct epoll_event ev;
-
-    memset(&ev, 0, sizeof(ev));
-    ev.events   = EPOLLIN;
-    ev.data.ptr = lP;                            // untagged: the loop's own (corCoLoop tags the coroutines')
-
-    if (epoll_ctl(lP->epollFd, EPOLL_CTL_ADD, lP->wakeFd, &ev) != 0)
-    {
-      COR_E("async client: epoll_ctl: %s", strerror(errno));
-      return -1;
-    }
-
-    pthread_mutex_init(&lP->mutex, NULL);
-    pthread_cond_init(&lP->room, NULL);
-
-    if (pthread_create(&lP->tid, NULL, loopThread, lP) != 0)
-    {
-      COR_E("async client: pthread_create: %s", strerror(errno));
+      corRestClientAsyncStop();                  // those that have started
       return -1;
     }
 
@@ -535,6 +570,8 @@ int corRestClientAsyncInitLocal(int inFlightMaxArg, int queueMaxArg)
   if (lP->wakeFd < 0)
   {
     COR_E("async client: eventfd: %s", strerror(errno));
+    free(loopV);
+    loopV = NULL;
     return -1;
   }
 
@@ -553,11 +590,20 @@ int corRestClientAsyncInitLocal(int inFlightMaxArg, int queueMaxArg)
 //
 void corRestClientAsyncHere(void)
 {
-  if ((loopN != 1) || (loopV[0].local == false) || (loopV[0].attached == true))
+  if ((loopN != 1) || (loopV[0].local == false))
     return;
 
-  AsyncLoop* lP  = &loopV[0];
-  CorCo*     coP = corCoCreate(localLoop, lP);
+  AsyncLoop* lP = &loopV[0];
+
+  pthread_mutex_lock(&lP->mutex);
+  bool taken = lP->attached;                     // by another loop
+  lP->attached = true;
+  pthread_mutex_unlock(&lP->mutex);
+
+  if (taken == true)
+    return;
+
+  CorCo* coP = corCoCreate(localLoop, lP);
 
   if (coP == NULL)
   {
@@ -570,8 +616,7 @@ void corRestClientAsyncHere(void)
     return;
   }
 
-  lP->attached = true;
-  onLocalLoop  = true;
+  onLocalLoop = true;
   corCoLoopResume(coP);                          // drains what was handed over before, then waits for its eventfd
 }
 
@@ -689,6 +734,8 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
   jobP->key   = key;
 
   pthread_mutex_lock(&lP->mutex);
+  int sender = (onLocalLoop == false)? 1 : 0;    // a coroutine of the local loop ends with that loop, before the sender is freed
+  lP->senders += sender;
 
   //
   // Room: another thread waits for the loop to make it. On the local sender's own loop the coroutine parks, the
@@ -722,7 +769,7 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
       pthread_mutex_lock(&lP->mutex);
       granted = rw.granted;
 
-      if (rw.handle != NULL)                     // not woken (the loop is stopping): out of the list
+      if (w != 1)                                // not woken (the loop is stopping): out of the list, if still in it
       {
         RoomWait** rPP = &lP->roomHead;
         RoomWait*  prevP = NULL;
@@ -739,11 +786,8 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
           if (lP->roomTail == &rw)
             lP->roomTail = prevP;
         }
-        rw.handle = NULL;
+        break;                                   // no waiting any more
       }
-
-      if (w != 1)                                // the loop is stopping: no waiting any more
-        break;
     }
   }
 
@@ -751,6 +795,8 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
   {
     if (granted == true)                         // the place it was handed: given back
       lP->outstanding -= 1;
+    lP->senders -= sender;
+    pthread_cond_broadcast(&lP->room);           // corRestClientAsyncStop may wait for this sender to leave
     pthread_mutex_unlock(&lP->mutex);
     free(jobP);
     return -1;
@@ -763,6 +809,7 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
   lP->tail         = jobP;
   if (granted == false)                          // a granted one has the answered request's place
     lP->outstanding += 1;
+  lP->senders -= sender;
 
   pthread_mutex_unlock(&lP->mutex);
 
@@ -802,30 +849,13 @@ static void jobsFailed(AsyncJob* jobP)
 
 // -----------------------------------------------------------------------------
 //
-// localStop - the local sender stopped: what it holds is finished on its loop, which still runs (the caller stops
-// the event loop after this), each request with its timeout; what its loop never started - the loop stopped
-// first - is answered here, as failed
+// loopRelease - a loop that has ended: its last senders gone, what it never started answered as failed
 //
-static void localStop(AsyncLoop* lP)
+static void loopRelease(AsyncLoop* lP)
 {
   pthread_mutex_lock(&lP->mutex);
-  lP->stopping = true;
-  pthread_cond_broadcast(&lP->room);
-  pthread_mutex_unlock(&lP->mutex);
-
-  corEventfdSignal(lP->wakeFd);
-
-  pthread_mutex_lock(&lP->mutex);
-  while ((lP->attached == true) && (lP->ended == false))
-  {
-    struct timespec ts;
-
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_nsec += 100 * 1000 * 1000;
-    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
-
-    pthread_cond_timedwait(&lP->room, &lP->mutex, &ts);
-  }
+  while (lP->senders > 0)
+    pthread_cond_wait(&lP->room, &lP->mutex);
 
   AsyncJob* listV[2] = { lP->head, lP->readyHead };   // never started: handed over, and a key's next made ready
 
@@ -857,9 +887,6 @@ static void localStop(AsyncLoop* lP)
     COR_W("async client: %d notification(s) on their way when the event loop stopped - never answered", lP->running);
 
   corEventfdClose(lP->wakeFd);
-  free(loopV);
-  loopV = NULL;
-  loopN = 0;
 }
 
 
@@ -868,14 +895,11 @@ static void localStop(AsyncLoop* lP)
 //
 // corRestClientAsyncStop -
 //
+// The local sender: what it holds is finished on its loop, which still runs (the caller stops the event loop after
+// this), each request with its timeout. What its loop never started - the loop stopped first - is answered here.
+//
 void corRestClientAsyncStop(void)
 {
-  if ((loopN == 1) && (loopV[0].local == true))
-  {
-    localStop(&loopV[0]);
-    return;
-  }
-
   for (int ix = 0; ix < loopN; ix++)
   {
     AsyncLoop* lP = &loopV[ix];
@@ -890,12 +914,26 @@ void corRestClientAsyncStop(void)
 
   for (int ix = 0; ix < loopN; ix++)
   {
-    pthread_join(loopV[ix].tid, NULL);
-    close(loopV[ix].epollFd);
-    corEventfdClose(loopV[ix].wakeFd);
+    AsyncLoop* lP = &loopV[ix];
+
+    if (lP->local == true)
+    {
+      pthread_mutex_lock(&lP->mutex);
+      while ((lP->attached == true) && (lP->ended == false))
+        pthread_cond_wait(&lP->room, &lP->mutex);
+      pthread_mutex_unlock(&lP->mutex);
+    }
+    else
+    {
+      pthread_join(lP->tid, NULL);
+      close(lP->epollFd);
+    }
+
+    loopRelease(lP);
   }
 
-  free(loopV);
+  if (loopV != NULL)
+    free(loopV);
   loopV = NULL;
   loopN = 0;
 }

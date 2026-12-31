@@ -15,6 +15,7 @@
 #include "corRest/corRest.h"                          // corRest, corRestP
 #include "corRest/CorRestState.h"                     // CorRestState
 #include "corRest/corRestHooks.h"                     // CorRestHook, CorRestUserData*Hook
+#include "corRest/corRestProblem.h"                   // corRestProblem
 #include "corRest/corRestStateInit.h"                 // corRestStateInit, corRestStateRelease, corRestUrlPathNormalize
 #include "corRest/corRestUrlValueEncode.h"            // corRestUrlValueDecode
 #include "corRest/corRestBackend.h"                   // corRestHttpHeaderAdd, corRestUriParamsParse, corRestProcessRequest, ...
@@ -76,6 +77,8 @@ void corRestRunJson
 
   corRestUriParamsParse();
 
+  bool complete = true;                                // false: no memory for all of the request
+
   for (int i = 0; i < headers; i++)
   {
     char* key   = corAllocStrdup(&corRest.kalloc, headerV[i].key);
@@ -83,6 +86,8 @@ void corRestRunJson
 
     if ((key != NULL) && (value != NULL))
       corRestHttpHeaderAdd(key, value);
+    else
+      complete = false;
   }
 
   char contentLength[16];
@@ -102,7 +107,12 @@ void corRestRunJson
       corRest.in.payload     = copy;
       corRest.in.payloadSize = bodyLen;
     }
+    else
+      complete = false;
   }
+
+  if (complete == false)
+    corRestProblem(500, COR_REST_ERROR_INTERNAL, "Internal Error", "out of memory");
 
   corRestProcessRequest();
 
