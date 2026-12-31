@@ -888,7 +888,7 @@ COR_TEST(listeners)
     corRestStop();
 
     unsigned short taken;
-    int            fd = peerListen(&taken);
+    int            fd = peerListenAny(&taken);
 
     COR_CHECK_INT(corRestInit(serviceV, 1, taken, 1), -1);
     COR_CHECK(corRestAsyncPoolUp() == false);

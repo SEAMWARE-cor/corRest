@@ -19,6 +19,9 @@
 #include <sys/socket.h>                 // socket, bind, listen
 #include <time.h>                       // clock_gettime, nanosleep
 #include <unistd.h>                     // read, write, close
+#ifdef __APPLE__
+#include <libproc.h>                    // proc_pidfdinfo
+#endif
 
 #include <openssl/evp.h>                // EVP_EC_gen
 #include <openssl/pem.h>                // PEM_write_bio_*
@@ -68,7 +71,7 @@ void peerSleepMs(int ms)
 
 
 
-int peerListen(unsigned short* portP)
+static int listenOn(in_addr_t address, unsigned short* portP)
 {
   int                fd = socket(AF_INET, SOCK_STREAM, 0);
   struct sockaddr_in addr;
@@ -76,7 +79,7 @@ int peerListen(unsigned short* portP)
 
   memset(&addr, 0, sizeof(addr));
   addr.sin_family      = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_addr.s_addr = htonl(address);
 
   if ((bind(fd, (struct sockaddr*) &addr, sizeof(addr)) != 0) || (listen(fd, 64) != 0) || (getsockname(fd, (struct sockaddr*) &addr, &len) != 0))
   {
@@ -87,6 +90,11 @@ int peerListen(unsigned short* portP)
   *portP = ntohs(addr.sin_port);
   return fd;
 }
+
+
+
+int peerListen(unsigned short* portP)    { return listenOn(INADDR_LOOPBACK, portP); }
+int peerListenAny(unsigned short* portP) { return listenOn(INADDR_ANY, portP);      }
 
 
 
@@ -163,16 +171,35 @@ int peerRead(int fd, char* buf, int maxLen, int timeoutMs)
 
 
 
+//
+// isListening - macOS has SO_ACCEPTCONN, but not for getsockopt (ENOPROTOOPT)
+//
+static bool isListening(int fd)
+{
+#ifdef __APPLE__
+  struct socket_fdinfo info;
+
+  if (proc_pidfdinfo(getpid(), fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info)) != (int) sizeof(info))
+    return false;
+  return (info.psi.soi_kind == SOCKINFO_TCP) && (info.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN);
+#else
+  int       listening = 0;
+  socklen_t len       = sizeof(listening);
+
+  return (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) == 0) && (listening != 0);
+#endif
+}
+
+
+
 unsigned short peerPort(const unsigned short* notV, int nots)
 {
   for (int fd = 3; fd < 256; fd++)
   {
     struct sockaddr_storage addr;
     socklen_t               addrLen = sizeof(addr);
-    int                     listening;
-    socklen_t               len     = sizeof(listening);
 
-    if ((getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) != 0) || (listening == 0))
+    if (isListening(fd) == false)
       continue;
     if (getsockname(fd, (struct sockaddr*) &addr, &addrLen) != 0)
       continue;

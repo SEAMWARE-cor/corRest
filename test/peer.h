@@ -71,6 +71,7 @@ extern const char*  peerServerName(void);
 // -----------------------------------------------------------------------------
 //
 // peerListen  - a listening socket on 127.0.0.1, its port in *portP
+// peerListenAny - ... on every address: on macOS, a port taken on 127.0.0.1 alone can still be had on every address
 // peerFull    - a port whose queue of connections is full: one more is neither made nor refused (Linux)
 // peerConnect - connected to 127.0.0.1:port, reads time out after 5 seconds
 // peerRead    - what comes until the peer closes, or maxLen bytes, or timeoutMs without any; its length
@@ -78,6 +79,7 @@ extern const char*  peerServerName(void);
 // peerCertificate - a self-signed certificate for localhost and 127.0.0.1, and its key: PEM; the SHA-256 of it in hex
 //
 extern int             peerListen(unsigned short* portP);
+extern int             peerListenAny(unsigned short* portP);
 extern unsigned short  peerFull(void);
 extern int             peerConnect(unsigned short port);
 extern int             peerRead(int fd, char* buf, int maxLen, int timeoutMs);
