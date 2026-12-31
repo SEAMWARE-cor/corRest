@@ -122,6 +122,34 @@ void corRestMutexLock(pthread_mutex_t* mutexP)
 
 // -----------------------------------------------------------------------------
 //
+// corRestRdLock -
+//
+void corRestRdLock(pthread_rwlock_t* lockP)
+{
+  CorRestState* savedP = corRestP;
+
+  corCoRdLock(lockP);
+  corRestP = savedP;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestWrLock -
+//
+void corRestWrLock(pthread_rwlock_t* lockP)
+{
+  CorRestState* savedP = corRestP;
+
+  corCoWrLock(lockP);
+  corRestP = savedP;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // corRestPark -
 //
 int corRestPark(void** handleP, int timeoutMs)

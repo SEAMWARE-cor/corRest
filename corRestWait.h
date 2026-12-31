@@ -66,7 +66,10 @@ extern void corRestCoLoopInit(int epollFd);
 // that waits for its turn (a free client of a pool). corRestPark answers as corCoLoopPark: 1 woken, 0 the
 // time ran out, -1 not in a coroutine of a loop.
 //
+// corRestRdLock / corRestWrLock: the same for a read/write lock (corCoRdLock, corCoWrLock).
 extern void corRestMutexLock(pthread_mutex_t* mutexP);
+extern void corRestRdLock(pthread_rwlock_t* lockP);
+extern void corRestWrLock(pthread_rwlock_t* lockP);
 extern int  corRestPark(void** handleP, int timeoutMs);
 
 #endif  // CORREST_CORRESTWAIT_H_
