@@ -15,7 +15,6 @@
 #include <stdio.h>                                // snprintf
 #include <stdlib.h>                               // malloc, free
 #include <string.h>                               // memset, strstr
-#include <sys/epoll.h>                            // epoll_create1
 #include <unistd.h>                               // close
 
 #if defined(__has_include)
