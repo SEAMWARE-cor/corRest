@@ -1,6 +1,6 @@
 #
 # CI - corRest built and its unit tests run: x86-64 and ARM (gcc), debug and release, under the sanitizers and valgrind,
-# with each HTTP server and without each part that can be left out, and the coverage in the run's summary; and on macOS
+# with each HTTP server and without each part that can be left out, and the coverage in the run's summary once a week and when started by hand; and on macOS
 # (clang) with the built-in server - libmicrohttpd has no epoll there. What it links (corBase, corAlloc, corLog, corTree,
 # corJson, corHttp) is main's.
 #
@@ -10,6 +10,8 @@ on:
   pull_request:
   push:
     branches: [ main ]
+  schedule:
+    - cron: '30 4 * * 0'              # once a week, with the coverage
   workflow_dispatch:
 
 permissions:
@@ -63,6 +65,7 @@ jobs:
         run: make -j4 clientLifetimeTest
 
       - name: Coverage
+        if: matrix.os == 'ubuntu-24.04' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         run: |
           make -s -j4 coverage > coverage.txt
           { echo '```'; grep '%' coverage.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
