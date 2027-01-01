@@ -421,12 +421,12 @@ static void* connServe(void* arg)
       break;
 
     pthread_mutex_lock(&lock);
+    const PeerAnswer* aP = mute? NULL : answerFor(request);
+
     if (requests < REQUESTS)
       requestV[requests++] = request;
     else
       free(request);
-
-    const PeerAnswer* aP = mute? NULL : answerFor(request);
     pthread_mutex_unlock(&lock);
 
     if (aP == NULL)

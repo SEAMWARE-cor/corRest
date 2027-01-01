@@ -12,6 +12,7 @@
 #include <errno.h>                                // errno, EBADF
 #include <poll.h>                                 // POLLIN
 #include <pthread.h>                              // pthread_create, pthread_join
+#include <stdint.h>                               // uint64_t, uintptr_t
 #include <stdio.h>                                // snprintf
 #include <string.h>                               // memset, strstr
 #include <unistd.h>                               // close
@@ -455,6 +456,206 @@ COR_TEST(keysMany)
   COR_CHECK_INT(failed, 0);
   end();
 }
+
+
+
+//
+// Two threads, and sixteen keys with a request on its way each, whatever their addresses: eight a thread. A key's next goes
+// where its first is, in order
+//
+static pthread_t tidV[80];
+static int       lastV[80];
+static int       stressNoV[80];
+static int       unordered;
+static int       moved;                           // answered on another thread than the key's one before
+
+typedef struct KeyJob { int key; int no; } KeyJob;
+
+static void answeredOn(void* ctx, int rc, CorRestClientResponse* respP)
+{
+  KeyJob* jP = (KeyJob*) ctx;
+
+  pthread_mutex_lock(&lock);
+  if (jP->no != lastV[jP->key] + 1)
+    ++unordered;
+  if ((jP->no > 1) && (pthread_equal(tidV[jP->key], pthread_self()) == 0))
+    ++moved;
+  lastV[jP->key] = jP->no;
+  tidV[jP->key]  = pthread_self();
+  ++ok;
+  pthread_mutex_unlock(&lock);
+}
+
+COR_TEST(keysBalanced)
+{
+  void*                keyV[16];
+  static KeyJob        jobV[16][3];
+  CorRestClientRequest req;
+  char                 url[100];
+  int                  keys  = 0;
+  int                  first = 0;
+
+  //
+  // Keys a hash of the address puts on one thread (corRestClientAsync.c: keyHash)
+  //
+  for (uint64_t k = 64; keys < 16; k += 64)
+  {
+    if ((((k * 0x9E3779B97F4A7C15ULL) >> 32) % 2) == 0)
+      keyV[keys++] = (void*) (uintptr_t) k;
+  }
+
+  port = peerStart(slowV, 2);
+  COR_CHECK_INT(corRestClientAsyncInit(2, 32, 100), 0);
+  snprintf(url, sizeof(url), "http://127.0.0.1:%d/slow", port);
+
+  for (int no = 1; no <= 3; no++)
+  {
+    for (int ix = 0; ix < 16; ix++)
+    {
+      jobV[ix][no - 1].key = ix;
+      jobV[ix][no - 1].no  = no;
+      corRestClientRequestInit(&req, CorVerbPost, url, NULL);
+      corRestClientRequestTimeout(&req, 5000, 5000);
+      COR_CHECK_INT(corRestClientAsyncSend(&req, keyV[ix], answeredOn, &jobV[ix][no - 1]), 0);
+      corRestClientRequestCleanup(&req);
+    }
+  }
+
+  corRestClientAsyncStop();
+
+  for (int ix = 0; ix < 16; ix++)
+    first += (pthread_equal(tidV[ix], tidV[0]) != 0) ? 1 : 0;
+
+  COR_CHECK_INT(ok, 48);
+  COR_CHECK_INT(unordered, 0);
+  COR_CHECK_INT(moved, 0);
+  COR_CHECK_INT(first, 8);
+  end();
+}
+
+
+
+//
+// Two threads, eight keys each; those of one have one request, those of the other six: four of these move, the order kept
+//
+static void keyJob(KeyJob* jP, int key, int no, void* keyP, const char* path)
+{
+  CorRestClientRequest req;
+  char                 url[100];
+
+  jP->key = key;
+  jP->no  = no;
+  snprintf(url, sizeof(url), "http://127.0.0.1:%d%s", port, path);
+  corRestClientRequestInit(&req, CorVerbPost, url, NULL);
+  corRestClientRequestTimeout(&req, 5000, 5000);
+  if (corRestClientAsyncSend(&req, keyP, answeredOn, jP) != 0)
+  {
+    pthread_mutex_lock(&lock);
+    ++failed;
+    pthread_mutex_unlock(&lock);
+  }
+  corRestClientRequestCleanup(&req);
+}
+
+static int answeredN(void)
+{
+  pthread_mutex_lock(&lock);
+  int n = ok + failed;
+  pthread_mutex_unlock(&lock);
+
+  return n;
+}
+
+COR_TEST(keysMove)
+{
+  static const PeerAnswer fastV[] = { { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab", PeerNext, "/", .delayMs = 20 } };
+  static KeyJob           jobV[16][6];
+  char                    keyV[16];
+  int                     first  = 0;
+  int                     answers = 0;
+
+  port = peerStart(fastV, 1);
+  COR_CHECK_INT(corRestClientAsyncInit(2, 32, 200), 0);
+
+  for (int no = 1; no <= 6; no++)
+  {
+    for (int ix = 0; ix < 16; ix++)
+    {
+      if ((no == 1) || (ix % 2 == 0))                                             // the even keys: all on the first thread
+      {
+        keyJob(&jobV[ix][no - 1], ix, no, &keyV[ix], "/");
+        ++answers;
+      }
+    }
+  }
+
+  for (int ms = 0; (answeredN() < answers) && (ms < 5000); ms++)                         // a loop that stops takes no key over
+    peerSleepMs(1);
+  corRestClientAsyncStop();
+
+  for (int ix = 2; ix < 16; ix += 2)
+    first += (pthread_equal(tidV[ix], tidV[0]) != 0) ? 1 : 0;
+
+  COR_CHECK_INT(ok, answers);
+  COR_CHECK_INT(moved, 4);
+  COR_CHECK_INT(unordered, 0);
+  COR_CHECK_INT(first, 3);                                                        // and key 0: four on each
+  end();
+}
+
+
+
+//
+// Four threads hand over, three send, eighty keys: every request is answered once, a key's in their order - those the stop
+// finds waiting, too
+//
+static KeyJob stressV[4][1000];
+static char   stressKeyV[80];
+
+static void* stressThread(void* arg)
+{
+  int t = (int) (intptr_t) arg;
+
+  for (int ix = 0; ix < 1000; ix++)
+  {
+    int key = (ix % 5 == 0) ? t * 20 + ix / 5 % 20 : t * 20 + ix % 2;             // two of its twenty have most
+
+    stressV[t][ix].key = key;
+    keyJob(&stressV[t][ix], key, ++stressNoV[key], &stressKeyV[key], "/");
+  }
+
+  return NULL;
+}
+
+static void stress(int queueMax, int stopAt)
+{
+  static const PeerAnswer fastV[] = { { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab", PeerNext, "/" } };
+  pthread_t               tV[4];
+
+  port = peerStart(fastV, 1);
+  corRestClientInit(30, 30, NULL);
+  COR_CHECK_INT(corRestClientAsyncInit(3, 16, queueMax), 0);
+  for (int t = 0; t < 4; t++)
+    pthread_create(&tV[t], NULL, stressThread, (void*) (intptr_t) t);
+
+  while (answeredN() < stopAt)
+    peerSleepMs(1);
+
+  for (int t = 0; t < 4; t++)
+    pthread_join(tV[t], NULL);
+
+  long long start = peerNowMs();
+
+  corRestClientAsyncStop();
+  COR_CHECK(peerNowMs() - start < 4000);                                          // finished, not given up
+  COR_CHECK_INT(ok, 4000);
+  COR_CHECK_INT(failed, 0);
+  COR_CHECK_INT(unordered, 0);
+  end();
+}
+
+COR_TEST(keysStress)     { stress(5000, 0);   }
+COR_TEST(keysStressFull) { stress(40,   500); }                                   // a full queue: those who hand over wait
 
 
 
