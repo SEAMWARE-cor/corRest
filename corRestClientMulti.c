@@ -24,6 +24,7 @@
 #include <netdb.h>                               // getaddrinfo, freeaddrinfo
 #include <time.h>                                // clock_gettime
 
+#include "corBase/corMemory.h"                   // corMalloc, corCalloc, corRealloc
 #include "corBase/corLinux.h"                    // epoll_create1, epoll_ctl, epoll_wait, MSG_NOSIGNAL (macOS: kqueue)
 #include "corBase/corCo.h"                      // corCoCurrent
 #include "corRest/corRestResolve.h"             // corRestResolve
@@ -134,11 +135,11 @@ static uint64_t nowMs(void)
 //
 CorRestClientMulti* corRestClientMultiCreate(int capacity)
 {
-  CorRestClientMulti* multi = (CorRestClientMulti*)calloc(1, sizeof(CorRestClientMulti));
+  CorRestClientMulti* multi = (CorRestClientMulti*)corCalloc(1, sizeof(CorRestClientMulti));
   if (multi == NULL)
     return NULL;
 
-  multi->entries = (CorrMultiEntry*)calloc(capacity, sizeof(CorrMultiEntry));
+  multi->entries = (CorrMultiEntry*)corCalloc(capacity, sizeof(CorrMultiEntry));
   if (multi->entries == NULL)
   {
     free(multi);
@@ -332,7 +333,7 @@ static int startConnect(CorrMultiEntry* entry)
     return -1;
   }
 
-  conn = (CorRestClientConn*)calloc(1, sizeof(CorRestClientConn));
+  conn = (CorRestClientConn*)corCalloc(1, sizeof(CorRestClientConn));
   if (conn == NULL)
   {
     close(fd);
@@ -347,7 +348,7 @@ static int startConnect(CorrMultiEntry* entry)
   conn->tls       = isTls;
   conn->keepAlive = true;
   conn->bufSize   = 8192;
-  conn->buf       = (char*)malloc(conn->bufSize);
+  conn->buf       = (char*)corMalloc(conn->bufSize);
   snprintf(conn->host, sizeof(conn->host), "%s", req->host);
 
   if (conn->buf == NULL)
@@ -744,7 +745,7 @@ int corRestClientMultiPerform(CorRestClientMulti* multi, int timeoutMs)
           if (conn->bufSize - conn->bufLen < 4096)
           {
             int   newSize = (conn->bufSize <= INT_MAX / 2)? conn->bufSize * 2 : 0;                  // not over 1 GiB
-            char* newBuf  = (newSize != 0)? (char*)realloc(conn->buf, newSize) : NULL;
+            char* newBuf  = (newSize != 0)? (char*)corRealloc(conn->buf, newSize) : NULL;
 
             if (newBuf == NULL)
             {

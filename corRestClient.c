@@ -24,6 +24,7 @@
 #include <netinet/tcp.h>                         // TCP_NODELAY
 #include <netdb.h>                               // getaddrinfo, freeaddrinfo
 
+#include "corBase/corMemory.h"                   // corMalloc, corCalloc, corRealloc
 #include "corBase/corLinux.h"                    // MSG_NOSIGNAL (macOS: 0, SIGPIPE ignored)
 #include "corRest/corRestResolve.h"             // corRestResolve
 #include "corRest/corRestWait.h"                // corRestWaitFd
@@ -213,7 +214,7 @@ void corRestClientRequestHeader(CorRestClientRequest* req, const char* name, con
     if (req->allocP != NULL)
       newV = (CorRestKeyValue*)corAlloc(req->allocP, newSize * sizeof(CorRestKeyValue));
     else
-      newV = (CorRestKeyValue*)malloc(newSize * sizeof(CorRestKeyValue));
+      newV = (CorRestKeyValue*)corMalloc(newSize * sizeof(CorRestKeyValue));
 
     if (newV == NULL)
       return;
@@ -457,7 +458,7 @@ static int connEnsureBuf(CorRestClientConn* conn, int needed)
     return -1;                                   // a response over 1 GiB
 
   int   newSize = conn->bufSize * 2;
-  char* newBuf = (char*)realloc(conn->buf, newSize);
+  char* newBuf = (char*)corRealloc(conn->buf, newSize);
   if (newBuf == NULL)
     return -1;
 
@@ -532,7 +533,7 @@ static int corRestClientSendOnce(CorRestClientRequest* req, CorRestClientRespons
   if (req->bodyJson != NULL)
   {
     int size = corJsonFastRenderSize(req->bodyJson);
-    renderedBody = (char*)malloc(size + 1);
+    renderedBody = (char*)corMalloc(size + 1);
     if (renderedBody == NULL)
     {
       setError(resp, CORR_ERR_ALLOC, "Failed to allocate JSON render buffer");
@@ -679,7 +680,7 @@ static CorRestClientConn* connCreate(const char* host, unsigned short port, bool
     return NULL;
 #endif
 
-  CorRestClientConn* conn = (CorRestClientConn*)calloc(1, sizeof(CorRestClientConn));
+  CorRestClientConn* conn = (CorRestClientConn*)corCalloc(1, sizeof(CorRestClientConn));
   if (conn == NULL)
   {
     close(fd);
@@ -692,7 +693,7 @@ static CorRestClientConn* connCreate(const char* host, unsigned short port, bool
   conn->connectTimeoutMs = timeoutMs;
   conn->keepAlive        = true;
   conn->bufSize          = 8192;
-  conn->buf              = (char*)malloc(conn->bufSize);
+  conn->buf              = (char*)corMalloc(conn->bufSize);
   snprintf(conn->host, sizeof(conn->host), "%s", host);
 
   if (conn->buf == NULL)
@@ -723,7 +724,7 @@ static char* redirectUrl(const CorRestClientRequest* req, const char* location)
   int         pathLen = 0;                                             // how much of the request's path stays
   bool        v6      = (strchr(req->host, ':') != NULL);
   int         size    = strlen(location) + strlen(path) + sizeof(req->host) + 32;
-  char*       url     = (char*) malloc(size);
+  char*       url     = (char*) corMalloc(size);
 
   if (url == NULL)
     return NULL;

@@ -16,6 +16,7 @@
 #include <pthread.h>                             // pthread_*
 #include <poll.h>                                // POLLIN
 
+#include "corBase/corMemory.h"                   // corMalloc, corCalloc
 #include "corBase/corLinux.h"                    // epoll_create1, epoll_ctl, epoll_wait, eventfd, corEventfdSignal (macOS: kqueue, a pipe)
 #include "corBase/corCo.h"                       // corCoCreate
 #include "corBase/corCoLoop.h"                   // corCoLoopEvent, corCoLoopExpire, corCoLoopResume, corCoLoopTimeoutMs, corCoLoopWait, corCoLoopCancel, corCoLoopPending
@@ -364,7 +365,7 @@ static void loopDrain(AsyncLoop* lP)
         continue;
       }
 
-      AsyncKey* kP = (AsyncKey*) calloc(1, sizeof(AsyncKey));
+      AsyncKey* kP = (AsyncKey*) corCalloc(1, sizeof(AsyncKey));
 
       if (kP != NULL)                            // out of memory: sent with no order kept
       {
@@ -514,7 +515,7 @@ int corRestClientAsyncInit(int threadN, int inFlightMaxArg, int queueMaxArg)
   inFlightMax = inFlightMaxArg;
   queueMax    = queueMaxArg;
 
-  loopV = (AsyncLoop*) calloc(threadN, sizeof(AsyncLoop));
+  loopV = (AsyncLoop*) corCalloc(threadN, sizeof(AsyncLoop));
   if (loopV == NULL)
     return -1;
 
@@ -584,7 +585,7 @@ int corRestClientAsyncInitLocal(int inFlightMaxArg, int queueMaxArg)
   if ((inFlightMaxArg < 1) || (queueMaxArg < inFlightMaxArg) || (loopV != NULL))
     return -1;
 
-  loopV = (AsyncLoop*) calloc(1, sizeof(AsyncLoop));
+  loopV = (AsyncLoop*) corCalloc(1, sizeof(AsyncLoop));
   if (loopV == NULL)
     return -1;
 
@@ -727,7 +728,7 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
   if (reqP->body != NULL)
     size += reqP->bodyLen + 1;
 
-  AsyncJob* jobP = (AsyncJob*) malloc(size);
+  AsyncJob* jobP = (AsyncJob*) corMalloc(size);
 
   if (jobP == NULL)
     return -1;

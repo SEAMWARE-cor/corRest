@@ -14,6 +14,8 @@
 #include <stdlib.h>                                    // malloc
 #include <string.h>                                    // memcpy, strchr, strcmp, strcspn, strlen
 
+#include "corBase/corMemory.h"                         // corMalloc
+
 #include "corRest/corRestClient.h"                     // CorRestClientRequest
 #if COR_WITH_CLIENT_PROXY
 #include "corRest/corRestClientProxy.h"                // corRestClientProxyFor
@@ -127,7 +129,7 @@ int corRestClientRequestRender(CorRestClientRequest* req, const char* body, int 
     size += keyLen + valueLen + 4;
   }
 
-  char* buf = (size <= INT_MAX)? (char*) malloc(size) : NULL;
+  char* buf = (size <= INT_MAX)? (char*) corMalloc(size) : NULL;
 
   if (buf == NULL)
   {

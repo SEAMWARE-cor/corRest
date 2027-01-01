@@ -15,6 +15,8 @@
 #include <string.h>                              // memchr, memcpy, memmove, strncmp
 #include <strings.h>                             // strncasecmp
 
+#include "corBase/corMemory.h"                   // corMalloc
+
 #include "corRest/corRestClient.h"                 // CorRestClientConn, CorRestClientResponse
 #include "corAlloc/CorAlloc.h"                   // CorAlloc
 #include "corAlloc/corAlloc.h"                   // corAlloc
@@ -391,7 +393,7 @@ static bool addResponseHeader(CorRestClientResponse* resp, char* name, char* val
   if (resp->headerCount >= resp->headerSize)
   {
     int              newSize = resp->headerSize * 2;
-    CorRestKeyValue* newV    = (CorRestKeyValue*) malloc(newSize * sizeof(CorRestKeyValue));
+    CorRestKeyValue* newV    = (CorRestKeyValue*) corMalloc(newSize * sizeof(CorRestKeyValue));
 
     if (newV == NULL)
       return false;
@@ -503,7 +505,7 @@ static int responseDetach(CorRestClientConn* conn, CorRestClientResponse* resp, 
 {
   int   len  = conn->bufLen;
   char* from = conn->buf;
-  char* to   = (allocP != NULL) ? corAlloc(allocP, len + 1) : (char*) malloc(len + 1);
+  char* to   = (allocP != NULL) ? corAlloc(allocP, len + 1) : (char*) corMalloc(len + 1);
 
   if (to == NULL)
     return -2;
