@@ -324,6 +324,8 @@ static void* loopThread(void* arg)
       corCoLoopResume(corCoCreate(coSend, (void*) ix));
     coSent[0] = send_("/slow", NULL, "0");                                        // on the loop's own stack: no wait there
   }
+  else
+    loopStarted = true;
 
   while (loopEnd == false)
     loopRound();
@@ -547,6 +549,8 @@ COR_TEST(localStopReceiverSilent)
   COR_CHECK_INT(corRestClientAsyncInitLocal(10, 100), 0);
   loopCancel = true;
   pthread_create(&tid, NULL, loopThread, NULL);
+  while (loopStarted == false)
+    peerSleepMs(1);
   for (int ix = 0; ix < 20; ix++)
     send_("/", &port, NULL);
 
