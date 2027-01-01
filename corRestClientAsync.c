@@ -134,11 +134,14 @@ static long long nowMs(void)
 //
 // keyHash / keyLookup - the keys with a request on its way, of one loop
 //
+// Mixed: the address of a key says nothing about the loop it gets. The address' own bits gave most of the keys of
+// one allocation pattern to a few of the loops, and of another to all of them
+//
 static unsigned int keyHash(void* key)
 {
-  uintptr_t k = (uintptr_t) key;
+  uint64_t k = (uint64_t) (uintptr_t) key;
 
-  return (unsigned int) ((k >> 4) ^ (k >> 16));
+  return (unsigned int) ((k * 0x9E3779B97F4A7C15ULL) >> 32);
 }
 
 static AsyncKey** keyLookup(AsyncLoop* lP, void* key)
