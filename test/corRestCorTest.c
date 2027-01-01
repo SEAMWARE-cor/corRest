@@ -918,6 +918,49 @@ COR_TEST(poolDown)
 
 
 
+//
+// corRestStop waits for the requests in flight - on a loop, on a thread of its own - and lets no more in
+//
+static volatile int stopped;
+static void* stopThread(void* arg) { corRestStop(); __atomic_store_n(&stopped, 1, __ATOMIC_RELEASE); return NULL; }
+
+static void stopWaits(void)
+{
+  serverStart(1);
+
+  Raw       idle = rawConnect();
+  Raw       r    = rawConnect();
+  uint32_t  c    = 0;
+  CorNode*  treeP;
+  pthread_t tid;
+
+  arrived  = 0;
+  finished = 0;
+  rawSend(&r, REQUEST, 7, requestMake("GET", "/wait/gate", NULL));
+  waitFor(&arrived, 1);
+
+  COR_CHECK_INT(pthread_create(&tid, NULL, stopThread, NULL), 0);
+  usleep(200000);
+  COR_CHECK_INT(__atomic_load_n(&stopped, __ATOMIC_ACQUIRE), 0);
+
+  rawSend(&idle, REQUEST, 8, requestMake("GET", "/path/a", NULL));                 // too late
+  COR_CHECK(closedByPeer(idle.fd));
+
+  COR_CHECK_INT(write(gateV[1], "x", 1), 1);
+  COR_CHECK_INT(rawRecv(&r, &c, &treeP), RESPONSE);
+  COR_CHECK_INT(c, 7);
+  COR_CHECK_INT(iOf(treeP, "status"), 200);
+  pthread_join(tid, NULL);
+  COR_CHECK_INT(finished, 1);                                                      // its post-response phase too
+  rawClose(&idle);
+  rawClose(&r);
+}
+
+COR_TEST(stopWaitsForLoop)   { coroutines = true;  stopWaits(); }
+COR_TEST(stopWaitsForThread) { coroutines = false; stopWaits(); }
+
+
+
 #if defined(__linux__)    // mocks
 //
 // Out of memory at any point: the connection is closed, or the request answered - never left waiting
