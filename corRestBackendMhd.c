@@ -34,6 +34,7 @@
 
 #include <microhttpd.h>
 
+#include "corBase/corMemory.h"           // corMemoryShort
 #include "corAlloc/corAlloc.h"            // corAlloc
 #include "corLog/corLog.h"                // COR_V
 
@@ -540,6 +541,50 @@ static enum MHD_Result mhdUpgradeQueue(struct MHD_Connection* connection, CorRes
 
 
 
+// -----------------------------------------------------------------------------
+//
+// memoryShortResponse - what a request gets while the process is short of memory (corMemoryShort): made at the start, as
+// there is no memory to make it with then. The same text as corHttp's (memoryShortSend).
+//
+static struct MHD_Response* memoryShortResponse = NULL;
+
+static void memoryShortResponseCreate(void)
+{
+  static const char body[] = "{\"type\":\"about:blank\",\"title\":\"Service Unavailable\",\"status\":503,"
+                             "\"detail\":\"out of memory for the moment: nothing was done\"}";
+
+  if (memoryShortResponse != NULL)
+    return;
+
+  memoryShortResponse = MHD_create_response_from_buffer(sizeof(body) - 1, (void*) body, MHD_RESPMEM_PERSISTENT);
+
+  if (memoryShortResponse != NULL)
+  {
+    MHD_add_response_header(memoryShortResponse, "Connection", "close");
+    MHD_add_response_header(memoryShortResponse, "Retry-After", "5");
+    MHD_add_response_header(memoryShortResponse, "Content-Type", "application/json");
+  }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// mhdAccept - a new connection: closed at once while the process is short of memory
+//
+// libmicrohttpd cannot leave its listener alone for a while, as corHttp does.
+//
+static enum MHD_Result mhdAccept(void* cls, const struct sockaddr* addrP, socklen_t addrLen)
+{
+  (void) cls;
+  (void) addrP;
+  (void) addrLen;
+
+  return (corMemoryShort() == true) ? MHD_NO : MHD_YES;
+}
+
+
+
 static enum MHD_Result mhdConnectionHandler
 (
   void*                  cls,
@@ -555,6 +600,9 @@ static enum MHD_Result mhdConnectionHandler
   // --- First call: allocate this connection's per-request state ---
   if (*con_cls == NULL)
   {
+    if ((corMemoryShort() == true) && (memoryShortResponse != NULL))
+      return MHD_queue_response(connection, 503, memoryShortResponse);
+
     COR_V("Request: %s %s", method, url); // one line per request (verbose mode, -v)
 
     // Each connection owns its CorRestState (hung on con_cls), so when the
@@ -564,7 +612,7 @@ static enum MHD_Result mhdConnectionHandler
     // through the corRest macro).
     CorRestState* conP = (CorRestState*) malloc(sizeof(CorRestState));
     if (conP == NULL)
-      return MHD_NO;
+      return (memoryShortResponse != NULL) ? MHD_queue_response(connection, 503, memoryShortResponse) : MHD_NO;
     *con_cls = conP;
     corRestP  = conP;
 
@@ -932,6 +980,8 @@ int corRestBackendStart(unsigned short port, int poolSize, char* keyPem, char* c
     return -1;                                         // not served in the clear instead
   }
 
+  memoryShortResponseCreate();
+
   // MHD_ALLOW_SUSPEND_RESUME (which bundles MHD_USE_ITC) lets the I/O threads
   // suspend a connection and hand it to the async worker pool; the worker
   // resumes it once the response is built.
@@ -958,7 +1008,7 @@ int corRestBackendStart(unsigned short port, int poolSize, char* keyPem, char* c
     mhdDaemon = MHD_start_daemon(
       flags | MHD_USE_TLS,
       port,
-      NULL,
+      mhdAccept,
       NULL,
       mhdConnectionHandler,
       NULL,
@@ -984,7 +1034,7 @@ int corRestBackendStart(unsigned short port, int poolSize, char* keyPem, char* c
     mhdDaemon = MHD_start_daemon(
       flags,
       port,
-      NULL,
+      mhdAccept,
       NULL,
       mhdConnectionHandler,
       NULL,
@@ -1055,7 +1105,7 @@ int corRestBackendListen(const char* host, unsigned short port)
   mhdDaemon2 = MHD_start_daemon(
     flags,
     port,
-    NULL,
+    mhdAccept,
     NULL,
     mhdConnectionHandler,
     (void*) (intptr_t) 1,

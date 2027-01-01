@@ -22,6 +22,7 @@
 #include "corAlloc/corAllocStrdup.h"              // corAllocStrdup
 #include "corBase/corLinux.h"                     // MSG_NOSIGNAL
 #include "corBase/corUnitTest.h"                  // COR_TEST, COR_CHECK*
+#include "corBase/corMemory.h"                    // corMemoryWaiting
 #include "corRest/corRest.h"                      // corRest
 #include "corRest/corRestBackend.h"               // corRestBackendSelect, corRestAsyncPoolUp
 #include "corRest/corRestClient.h"                // corRestClientRequestDo, ...
@@ -1148,6 +1149,56 @@ COR_TEST(upgradeOutOfMemory)
   }
 }
 #endif
+
+
+
+//
+// The process is short of memory (corMemoryShort): a request on an open connection gets the 503 that is ready, and no
+// connection is taken - libmicrohttpd closes it, corHttp leaves it waiting. Then there is memory again
+//
+COR_TEST(shortOfMemory)
+{
+  static const char* requestV[] =
+  {
+    "GET /get HTTP/1.1\r\nHost: h\r\n\r\n",
+    "POST /echo HTTP/1.1\r\nHost: h\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nbody"
+  };
+
+  EVERY_SERVER(s)
+  {
+    start(2);
+
+    for (int rx = 0; rx < 2; rx++)
+    {
+      int fd = openAndSend("GET /get/1 HTTP/1.1\r\nHost: h\r\n\r\n");
+
+      answerRead(fd);
+      COR_CHECK(has("X-Path: /get/1\r\n"));
+
+      atomic_store(&corMemoryWaiting, 1);
+      send(fd, requestV[rx], strlen(requestV[rx]), MSG_NOSIGNAL);
+      out[peerRead(fd, out, sizeof(out) - 1, 5000)] = 0;                                     // until it is closed
+      COR_CHECK(has("HTTP/1.1 503 Service Unavailable\r\n") && has("Retry-After: 5\r\n") && has("onnection: close\r\n"));
+      COR_CHECK(has("Content-Type: application/json\r\n") && has("\r\n\r\n{\"type\":\"about:blank\",\"title\":\"Service Unavailable\",\"status\":503,"));
+      close(fd);
+
+      fd = openAndSend("GET /get/2 HTTP/1.1\r\nHost: h\r\n" END);
+      out[peerRead(fd, out, sizeof(out) - 1, 200)] = 0;
+      COR_CHECK_INT(out[0], 0);
+
+      atomic_store(&corMemoryWaiting, 0);
+      if (s == Builtin)
+      {
+        out[peerRead(fd, out, sizeof(out) - 1, 5000)] = 0;
+        COR_CHECK(has("X-Path: /get/2\r\n"));
+      }
+      close(fd);
+    }
+
+    COR_CHECK_INT(ask("GET /get HTTP/1.1\r\nHost: h\r\n" END), 200);
+    corRestStop();
+  }
+}
 #endif  // mocks
 
 
