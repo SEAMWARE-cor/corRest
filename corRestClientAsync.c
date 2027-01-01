@@ -36,8 +36,9 @@
 //
 typedef struct AsyncJob
 {
-  struct AsyncJob*  next;                        // in the loop's queue, or in its key's waiting list
-  struct AsyncLoop* loopP;
+  struct AsyncJob*  next;                        // in a loop's queue, or in its key's waiting list
+  struct AsyncLoop* loopP;                       // the loop it runs on
+  struct AsyncLoop* roomP;                       // the loop whose room it takes (outstanding) - another one, if its key moved
   void*             key;                         // the order key - NULL: none
   CorRestVerb       verb;
   char*             url;
@@ -57,16 +58,6 @@ typedef struct AsyncJob
 //
 // AsyncLoop - one thread of the sender
 //
-typedef struct AsyncKey
-{
-  void*             key;
-  AsyncJob*         waitHead;                    // the key's requests handed over after the one on its way
-  AsyncJob*         waitTail;
-  struct AsyncKey*  next;                        // in its bucket
-} AsyncKey;
-
-#define KEY_BUCKETS 1024
-
 typedef struct AsyncLoop
 {
   pthread_t        tid;
@@ -76,12 +67,12 @@ typedef struct AsyncLoop
   pthread_cond_t   room;                         // signalled when outstanding drops
   AsyncJob*        head;                         // handed over, not yet started
   AsyncJob*        tail;
-  int              outstanding;                  // handed over and not finished (waiting + on their way)
+  int              outstanding;                  // handed over and not finished (waiting + on their way), on whatever loop
+  int              keys;                         // the keys it has (AsyncKey.loopIx) - atomic
   int              senders;                      // threads inside corRestClientAsyncSend with this loop: it is not freed under them
   int              running;                      // on their way (a coroutine each) - the loop's thread only
   AsyncJob*        readyHead;                    // a key's next, ready to start - the loop's thread only
   AsyncJob*        readyTail;
-  AsyncKey*        keyV[KEY_BUCKETS];            // the keys with a request on its way - the loop's thread only
   bool             stopping;
   long long        stopBy;                       // stopping: what is not finished by then (nowMs) is given up
   bool             local;                        // no thread of its own: a coroutine of an event loop (corRestClientAsyncInitLocal)
@@ -106,6 +97,31 @@ typedef struct RoomWait
   bool             granted;                      // woken with the place of an answered request
   struct RoomWait* next;
 } RoomWait;
+
+
+
+// -----------------------------------------------------------------------------
+//
+// AsyncKey - an order key with a request handed to a loop and not finished, and those handed over after it
+//
+// One table for all loops: a key is not bound to one. When its request is finished the next goes out, on the loop that has
+// far fewer keys if there is one (keyNext). Bound to a loop, a few busy keys came to lie on one, its thread the limit and
+// another one idle; and they stayed there, as a key that always has a request waiting is never without a loop.
+//
+typedef struct AsyncKey
+{
+  void*             key;
+  int               loopIx;                      // the loop that has its request
+  AsyncJob*         waitHead;                    // those handed over after it
+  AsyncJob*         waitTail;
+  struct AsyncKey*  next;                        // in its bucket
+} AsyncKey;
+
+#define KEY_BUCKETS 4096
+#define KEY_LOCKS   64                           // one for each 64th bucket
+
+static AsyncKey**      keyV = NULL;
+static pthread_mutex_t keyLockV[KEY_LOCKS];      // taken inside a loop's mutex, never the other way around
 
 static AsyncLoop*    loopV     = NULL;
 static int           loopN     = 0;
@@ -133,10 +149,10 @@ static long long nowMs(void)
 
 // -----------------------------------------------------------------------------
 //
-// keyHash / keyLookup - the keys with a request on its way, of one loop
+// keyHash / keyLock / keyLookup - a key in the table: its lock held around the lookup and what is done with the result
 //
-// Mixed: the address of a key says nothing about the loop it gets. The address' own bits gave most of the keys of
-// one allocation pattern to a few of the loops, and of another to all of them
+// Mixed: the address of a key says nothing about the bucket it gets. The address' own bits gave most of the keys of
+// one allocation pattern to a few of the buckets
 //
 static unsigned int keyHash(void* key)
 {
@@ -145,9 +161,17 @@ static unsigned int keyHash(void* key)
   return (unsigned int) ((k * 0x9E3779B97F4A7C15ULL) >> 32);
 }
 
-static AsyncKey** keyLookup(AsyncLoop* lP, void* key)
+static pthread_mutex_t* keyLock(void* key)
 {
-  AsyncKey** kPP = &lP->keyV[keyHash(key) % KEY_BUCKETS];
+  pthread_mutex_t* lockP = &keyLockV[keyHash(key) % KEY_LOCKS];
+
+  pthread_mutex_lock(lockP);
+  return lockP;
+}
+
+static AsyncKey** keyLookup(void* key)
+{
+  AsyncKey** kPP = &keyV[keyHash(key) % KEY_BUCKETS];
 
   while ((*kPP != NULL) && ((*kPP)->key != key))
     kPP = &(*kPP)->next;
@@ -159,9 +183,180 @@ static AsyncKey** keyLookup(AsyncLoop* lP, void* key)
 
 // -----------------------------------------------------------------------------
 //
+// loopFewestKeys - the loop with the fewest keys; as many on two: the first - with little to send one thread is woken and
+// the others sleep
+//
+static int loopFewestKeys(void)
+{
+  int loopIx = 0;
+  int fewest = -1;
+
+  for (int ix = 0; ix < loopN; ix++)
+  {
+    int keys = __atomic_load_n(&loopV[ix].keys, __ATOMIC_RELAXED);
+
+    if (__atomic_load_n(&loopV[ix].ended, __ATOMIC_RELAXED) == true)         // its thread is gone
+      continue;
+
+    if ((fewest == -1) || (keys < fewest))
+    {
+      fewest = keys;
+      loopIx = ix;
+    }
+  }
+
+  return loopIx;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// keyLoop - the loop for a request of a key: the one that has the key, else the one with the fewest
+//
+static int keyLoop(void* key)
+{
+  if (loopN == 1)
+    return 0;
+
+  pthread_mutex_t* lockP  = keyLock(key);
+  AsyncKey*        kP     = *keyLookup(key);
+  int              loopIx = (kP != NULL) ? kP->loopIx : -1;
+
+  pthread_mutex_unlock(lockP);
+
+  return (loopIx != -1) ? loopIx : loopFewestKeys();
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// keyWait - a request handed over whose key has one not finished: behind it, true. Else the key is the loop's, false: the
+// request is to be given to the loop
+//
+// Out of memory: false, and the request has no key any more - sent with no order kept
+//
+static bool keyWait(AsyncLoop* lP, AsyncJob* jobP)
+{
+  pthread_mutex_t* lockP = keyLock(jobP->key);
+  AsyncKey**       kPP   = keyLookup(jobP->key);
+  AsyncKey*        kP    = *kPP;
+  bool             waits = (kP != NULL);
+
+  if (waits == true)
+  {
+    if (kP->waitTail == NULL)
+      kP->waitHead = jobP;
+    else
+      kP->waitTail->next = jobP;
+    kP->waitTail = jobP;
+  }
+  else if ((kP = (AsyncKey*) corCalloc(1, sizeof(AsyncKey))) != NULL)
+  {
+    kP->key    = jobP->key;
+    kP->loopIx = lP - loopV;
+    *kPP       = kP;
+    __atomic_fetch_add(&lP->keys, 1, __ATOMIC_RELAXED);
+  }
+
+  pthread_mutex_unlock(lockP);
+
+  if (kP == NULL)
+    jobP->key = NULL;
+
+  return waits;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// keyNext - a request of the key is finished: the key's next one, and the loop for it; none (NULL): the key is gone
+//
+// The loop stays the same, unless the key has still more waiting and another loop has at least two keys fewer: one key
+// moved between loops that differ by one would only turn the difference around.
+//
+static AsyncJob* keyNext(AsyncLoop* lP, void* key, AsyncLoop** loopPP)
+{
+  pthread_mutex_t* lockP = keyLock(key);
+  AsyncKey**       kPP   = keyLookup(key);
+  AsyncKey*        kP    = *kPP;
+  AsyncJob*        nextP = kP->waitHead;
+
+  *loopPP = lP;
+
+  if (nextP == NULL)
+  {
+    *kPP = kP->next;
+    free(kP);
+    __atomic_fetch_sub(&lP->keys, 1, __ATOMIC_RELAXED);
+  }
+  else
+  {
+    kP->waitHead = nextP->next;
+    if (kP->waitHead == NULL)
+      kP->waitTail = NULL;
+    nextP->next = NULL;
+
+    if ((loopN > 1) && (kP->waitHead != NULL))
+    {
+      int        loopIx = loopFewestKeys();
+      AsyncLoop* toP    = &loopV[loopIx];
+
+      if (__atomic_load_n(&lP->keys, __ATOMIC_RELAXED) - __atomic_load_n(&toP->keys, __ATOMIC_RELAXED) >= 2)
+      {
+        __atomic_fetch_sub(&lP->keys, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&toP->keys, 1, __ATOMIC_RELAXED);
+        kP->loopIx = loopIx;
+        *loopPP    = toP;
+      }
+    }
+  }
+
+  pthread_mutex_unlock(lockP);
+  return nextP;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// keyBack - a key moved to a loop that takes nothing more (the sender stops): it stays on the one it was on
+//
+static void keyBack(AsyncLoop* lP, AsyncLoop* toP, void* key)
+{
+  pthread_mutex_t* lockP = keyLock(key);
+
+  (*keyLookup(key))->loopIx = lP - loopV;
+  __atomic_fetch_sub(&toP->keys, 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&lP->keys, 1, __ATOMIC_RELAXED);
+
+  pthread_mutex_unlock(lockP);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// loopQueue - a request at the end of the loop's queue - the loop's mutex held
+//
+static void loopQueue(AsyncLoop* lP, AsyncJob* jobP)
+{
+  if (lP->tail == NULL)
+    lP->head = jobP;
+  else
+    lP->tail->next = jobP;
+  lP->tail = jobP;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // jobRun - one request, in a coroutine of the loop: sent, its answer handed to the caller's function
 //
-// A request with an order key: the next one of its key, if any, is made ready - the loop starts it
+// A request with an order key: the next one of its key, if any, is made ready - the loop starts it - or goes to another loop
 //
 static void roomWake(AsyncLoop* lP, bool all)
 {
@@ -192,8 +387,9 @@ static void roomWake(AsyncLoop* lP, bool all)
 static void jobRun(void* arg)
 {
   AsyncJob*              jobP = (AsyncJob*) arg;
-  AsyncLoop*             lP   = jobP->loopP;
-  void*                  key  = jobP->key;
+  AsyncLoop*             lP    = jobP->loopP;
+  AsyncLoop*             roomP = jobP->roomP;
+  void*                  key   = jobP->key;
   CorRestClientRequest   req;
   CorRestClientResponse  resp;
 
@@ -222,29 +418,34 @@ static void jobRun(void* arg)
 
   if (key != NULL)
   {
-    AsyncKey** kPP = keyLookup(lP, key);
-    AsyncKey*  kP  = *kPP;
+    AsyncLoop* toP;
+    AsyncJob*  nextP = keyNext(lP, key, &toP);
 
-    if ((kP != NULL) && (kP->waitHead != NULL))  // the key's next: ready, the key stays on its way
+    if ((nextP != NULL) && (toP != lP))          // to another loop - which may have been stopped, and ended, meanwhile
     {
-      AsyncJob* nextP = kP->waitHead;
+      pthread_mutex_lock(&toP->mutex);
+      bool taken = (toP->stopping == false) && (toP->ended == false);
+      if (taken == true)
+      {
+        loopQueue(toP, nextP);
+        corEventfdSignal(toP->wakeFd);           // its mutex held: the loop cannot end before it
+      }
+      pthread_mutex_unlock(&toP->mutex);
 
-      kP->waitHead = nextP->next;
-      if (kP->waitHead == NULL)
-        kP->waitTail = NULL;
+      if (taken == true)
+        nextP = NULL;
+      else
+        keyBack(lP, toP, key);
+    }
 
-      nextP->next = NULL;
+    if (nextP != NULL)
+    {
       if (lP->readyTail == NULL)
         lP->readyHead = nextP;
       else
         lP->readyTail->next = nextP;
       lP->readyTail = nextP;
       ready         = true;
-    }
-    else if (kP != NULL)                         // nothing more of the key
-    {
-      *kPP = kP->next;
-      free(kP);
     }
   }
 
@@ -253,20 +454,25 @@ static void jobRun(void* arg)
   //
   RoomWait* grantP = NULL;
 
-  pthread_mutex_lock(&lP->mutex);
-  if ((lP->local == true) && (lP->roomHead != NULL) && (lP->stopping == false))
+  pthread_mutex_lock(&roomP->mutex);
+  if ((roomP->local == true) && (roomP->roomHead != NULL) && (roomP->stopping == false))
   {
-    grantP       = lP->roomHead;
-    lP->roomHead = grantP->next;
-    if (lP->roomHead == NULL)
-      lP->roomTail = NULL;
+    grantP          = roomP->roomHead;
+    roomP->roomHead = grantP->next;
+    if (roomP->roomHead == NULL)
+      roomP->roomTail = NULL;
     grantP->next    = NULL;
     grantP->granted = true;
   }
   else
-    lP->outstanding -= 1;
+    roomP->outstanding -= 1;
+  pthread_cond_signal(&roomP->room);
+  if ((roomP != lP) && (roomP->stopping == true))          // it may wait for this one only
+    corEventfdSignal(roomP->wakeFd);
+  pthread_mutex_unlock(&roomP->mutex);
+
+  pthread_mutex_lock(&lP->mutex);
   bool wake = (ready == true) || (lP->head != NULL) || (lP->stopping == true);
-  pthread_cond_signal(&lP->room);
   pthread_mutex_unlock(&lP->mutex);
 
   if ((grantP != NULL) && (grantP->handle != NULL))
@@ -290,6 +496,7 @@ static void jobRun(void* arg)
 static void jobStart(AsyncLoop* lP, AsyncJob* jobP)
 {
   lP->running += 1;
+  jobP->loopP  = lP;
 
   CorCo* coP = corCoCreate(jobRun, jobP);
 
@@ -313,8 +520,7 @@ static void jobStart(AsyncLoop* lP, AsyncJob* jobP)
 //
 // loopDrain - the jobs waiting, each started in a coroutine of its own - while fewer than inFlightMax are on their way
 //
-// First the ready ones (a key's next, its previous answered), then those handed over: one whose key has a request on
-// its way waits in the key's list, behind it - a key's requests go out one at a time, in the order handed over
+// First the ready ones (a key's next, its previous answered), then those handed over
 //
 static void loopDrain(AsyncLoop* lP)
 {
@@ -351,31 +557,6 @@ static void loopDrain(AsyncLoop* lP)
 
     jobP->next = NULL;
 
-    if (jobP->key != NULL)
-    {
-      AsyncKey** kPP = keyLookup(lP, jobP->key);
-
-      if (*kPP != NULL)                          // its key has one on its way: behind it
-      {
-        if ((*kPP)->waitTail == NULL)
-          (*kPP)->waitHead = jobP;
-        else
-          (*kPP)->waitTail->next = jobP;
-        (*kPP)->waitTail = jobP;
-        continue;
-      }
-
-      AsyncKey* kP = (AsyncKey*) corCalloc(1, sizeof(AsyncKey));
-
-      if (kP != NULL)                            // out of memory: sent with no order kept
-      {
-        kP->key = jobP->key;
-        *kPP    = kP;
-      }
-      else
-        jobP->key = NULL;
-    }
-
     jobStart(lP, jobP);
   }
 }
@@ -404,7 +585,7 @@ static void* loopThread(void* arg)
       COR_E("async client loop: epoll_wait: %s", strerror(errno));
 
       pthread_mutex_lock(&lP->mutex);
-      lP->ended = true;
+      __atomic_store_n(&lP->ended, true, __ATOMIC_RELAXED);      // loopFewestKeys reads it with no lock
       pthread_cond_broadcast(&lP->room);
       pthread_mutex_unlock(&lP->mutex);
       break;
@@ -430,7 +611,7 @@ static void* loopThread(void* arg)
     }
 
     pthread_mutex_lock(&lP->mutex);
-    bool done   = (lP->stopping == true) && (lP->outstanding == 0);
+    bool done   = (lP->stopping == true) && (lP->outstanding == 0) && (lP->running == 0) && (lP->head == NULL) && (lP->readyHead == NULL);
     bool giveUp = (lP->stopping == true) && (done == false) && (nowMs() >= lP->stopBy);
     pthread_mutex_unlock(&lP->mutex);
 
@@ -505,6 +686,26 @@ static int loopSetup(AsyncLoop* lP)
 
 // -----------------------------------------------------------------------------
 //
+// keysInit - the key table
+//
+static void keysRelease(void);
+
+static bool keysInit(void)
+{
+  keyV = (AsyncKey**) corCalloc(KEY_BUCKETS, sizeof(AsyncKey*));
+  if (keyV == NULL)
+    return false;
+
+  for (int ix = 0; ix < KEY_LOCKS; ix++)
+    pthread_mutex_init(&keyLockV[ix], NULL);
+
+  return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // corRestClientAsyncInit -
 //
 int corRestClientAsyncInit(int threadN, int inFlightMaxArg, int queueMaxArg)
@@ -518,6 +719,13 @@ int corRestClientAsyncInit(int threadN, int inFlightMaxArg, int queueMaxArg)
   loopV = (AsyncLoop*) corCalloc(threadN, sizeof(AsyncLoop));
   if (loopV == NULL)
     return -1;
+
+  if (keysInit() == false)
+  {
+    free(loopV);
+    loopV = NULL;
+    return -1;
+  }
 
   for (int ix = 0; ix < threadN; ix++)
   {
@@ -589,6 +797,13 @@ int corRestClientAsyncInitLocal(int inFlightMaxArg, int queueMaxArg)
   if (loopV == NULL)
     return -1;
 
+  if (keysInit() == false)
+  {
+    free(loopV);
+    loopV = NULL;
+    return -1;
+  }
+
   inFlightMax = inFlightMaxArg;
   queueMax    = queueMaxArg;
 
@@ -601,6 +816,7 @@ int corRestClientAsyncInitLocal(int inFlightMaxArg, int queueMaxArg)
   if (lP->wakeFd < 0)
   {
     COR_E("async client: eventfd: %s", strerror(errno));
+    keysRelease();
     free(loopV);
     loopV = NULL;
     return -1;
@@ -776,12 +992,13 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
   }
 
   //
-  // To a loop - a key always to the same one - waiting while it holds queueMax
+  // To a loop - a key's to the one that has the key - waiting while it holds queueMax
   //
-  unsigned int ix = (key != NULL) ? keyHash(key) : __atomic_fetch_add(&nextLoop, 1, __ATOMIC_RELAXED);
-  AsyncLoop*   lP = &loopV[ix % loopN];
+  int        loopIx = (key != NULL) ? keyLoop(key) : (int) (__atomic_fetch_add(&nextLoop, 1, __ATOMIC_RELAXED) % loopN);
+  AsyncLoop* lP     = &loopV[loopIx];
 
   jobP->loopP = lP;
+  jobP->roomP = lP;
   jobP->key   = key;
 
   pthread_mutex_lock(&lP->mutex);
@@ -853,16 +1070,18 @@ int corRestClientAsyncSend(CorRestClientRequest* reqP, void* key, CorRestAsyncDo
     return -1;
   }
 
-  if (lP->tail == NULL)
-    lP->head = jobP;
-  else
-    lP->tail->next = jobP;
-  lP->tail         = jobP;
+  bool waits = (key != NULL) && (keyWait(lP, jobP) == true);
+
+  if (waits == false)
+    loopQueue(lP, jobP);
   if (granted == false)                          // a granted one has the answered request's place
     lP->outstanding += 1;
   lP->senders -= sender;
 
   pthread_mutex_unlock(&lP->mutex);
+
+  if (waits == true)                             // the one before it, when finished, sees to it
+    return 0;
 
   //
   // On the local sender's own loop: started right here, after what was handed over before it - no eventfd,
@@ -900,7 +1119,7 @@ static void jobsFailed(AsyncJob* jobP)
 
 // -----------------------------------------------------------------------------
 //
-// loopRelease - a loop that has ended: its last senders gone, what it never started answered as failed
+// loopRelease - a loop that has ended, as all the others: its last senders gone, what it never started answered as failed
 //
 static void loopRelease(AsyncLoop* lP)
 {
@@ -919,25 +1138,40 @@ static void loopRelease(AsyncLoop* lP)
   for (int lx = 0; lx < 2; lx++)
     jobsFailed(listV[lx]);
 
-  for (int bx = 0; bx < KEY_BUCKETS; bx++)       // a key's requests behind the one on its way
-  {
-    AsyncKey* kP = lP->keyV[bx];
-
-    while (kP != NULL)
-    {
-      AsyncKey* nextP = kP->next;
-
-      jobsFailed(kP->waitHead);
-      free(kP);
-      kP = nextP;
-    }
-    lP->keyV[bx] = NULL;
-  }
-
   if (lP->running > 0)
     COR_W("async client: %d notification(s) on their way when the event loop stopped - never answered", lP->running);
 
   corEventfdClose(lP->wakeFd);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// keysRelease - the key table, all loops ended: the requests behind one never finished answered as failed
+//
+static void keysRelease(void)
+{
+  if (keyV == NULL)
+    return;
+
+  for (int bx = 0; bx < KEY_BUCKETS; bx++)
+  {
+    while (keyV[bx] != NULL)
+    {
+      AsyncKey* kP = keyV[bx];
+
+      keyV[bx] = kP->next;
+      jobsFailed(kP->waitHead);
+      free(kP);
+    }
+  }
+
+  for (int ix = 0; ix < KEY_LOCKS; ix++)
+    pthread_mutex_destroy(&keyLockV[ix]);
+
+  free(keyV);
+  keyV = NULL;
 }
 
 
@@ -1001,9 +1235,15 @@ void corRestClientAsyncStop(void)
       pthread_join(lP->tid, NULL);
       close(lP->epollFd);
     }
-
-    loopRelease(lP);
   }
+
+  //
+  // All have ended: until then one may finish a request that takes another's room
+  //
+  for (int ix = 0; ix < loopN; ix++)
+    loopRelease(&loopV[ix]);
+
+  keysRelease();
 
   if (loopV != NULL)
     free(loopV);
