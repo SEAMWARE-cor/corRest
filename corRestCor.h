@@ -50,6 +50,16 @@ extern bool corRestCorListen(unsigned short port, int loopCount);
 
 // -----------------------------------------------------------------------------
 //
+// corRestCorStop - no more connections nor requests: those in flight finished, with their post-response phase
+//
+// corRestStop calls it, before it frees what a request uses.
+//
+extern void corRestCorStop(void);
+
+
+
+// -----------------------------------------------------------------------------
+//
 // CorRestCorResponse - what a cor:// request answered
 //
 typedef struct CorRestCorResponse

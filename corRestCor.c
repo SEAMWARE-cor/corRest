@@ -868,16 +868,43 @@ static char* frameTake(ServerConn* scP, uint32_t* lenP, uint32_t* correlationP)
 
 // -----------------------------------------------------------------------------
 //
+// The requests in flight - from reqGet to the end of reqRelease - and whether the server is stopping (corRestCorStop)
+//
+// Counted before "stopping" is looked at, and corRestCorStop sets it before it looks at the count: a request is
+// either refused, or waited for.
+//
+static _Atomic int  requestsInFlight = 0;
+static _Atomic bool stopping         = false;
+static int          serverFd         = -1;           // the socket that listens
+
+
+
+// -----------------------------------------------------------------------------
+//
 // reqGet / reqRelease - a request's memory: the connection's spare, or a new one
+//
+// NULL: no memory, or the server is stopping.
 //
 static ServerReq* reqGet(ServerConn* scP)
 {
+  atomic_fetch_add(&requestsInFlight, 1);
+
+  if (atomic_load(&stopping) == true)
+  {
+    atomic_fetch_sub(&requestsInFlight, 1);
+    return NULL;
+  }
+
   ServerReq* reqP = atomic_exchange(&scP->spare, NULL);
 
   if (reqP == NULL)
   {
     if ((reqP = malloc(sizeof(ServerReq))) == NULL)
+    {
+      atomic_fetch_sub(&requestsInFlight, 1);
       return NULL;
+    }
+
     corAllocBufferInit(&reqP->ka, reqP->kaBuf, sizeof(reqP->kaBuf), 64 * 1024, NULL, "cor:// request");
   }
 
@@ -905,6 +932,7 @@ static void reqRelease(ServerReq* reqP)
   }
 
   connUnref(scP);                                    // after the spare: the last reference frees it too
+  atomic_fetch_sub(&requestsInFlight, 1);
 }
 
 
@@ -1496,6 +1524,13 @@ static void* listener(void* arg)
     socklen_t               peerLen = sizeof(peer);
     int                     fd      = accept(listenFd, (struct sockaddr*) &peer, &peerLen);
 
+    if (atomic_load(&stopping) == true)
+    {
+      if (fd >= 0)
+        close(fd);
+      break;
+    }
+
     if (fd < 0)
     {
       if (errno == EINTR)
@@ -1546,6 +1581,7 @@ static void* listener(void* arg)
     }
   }
 
+  close(listenFd);
   return NULL;
 }
 
@@ -1603,9 +1639,31 @@ bool corRestCorListen(unsigned short port, int loopCount)
     return false;
   }
   pthread_detach(tid);
+  serverFd = fd;
 
   COR_V("cor:// listening on port %d, %d event loop%s", port, loops, (loops == 1) ? "" : "s");
   return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestCorStop -
+//
+// The loops go on: a request that waits is a coroutine of one of them, and ends there.
+//
+void corRestCorStop(void)
+{
+  if (serverFd < 0)
+    return;
+
+  atomic_store(&stopping, true);
+  shutdown(serverFd, SHUT_RDWR);                     // wakes the listener up, and it closes the socket
+  serverFd = -1;
+
+  while (atomic_load(&requestsInFlight) > 0)
+    usleep(1000);
 }
 
 

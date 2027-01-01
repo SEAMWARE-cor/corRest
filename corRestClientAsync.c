@@ -12,13 +12,13 @@
 #include <stdint.h>                              // uint64_t, uintptr_t
 #include <unistd.h>                              // read, close
 #include <errno.h>                               // errno, EINTR
-#include <time.h>                                // time
+#include <time.h>                                // time, clock_gettime
 #include <pthread.h>                             // pthread_*
 #include <poll.h>                                // POLLIN
 
 #include "corBase/corLinux.h"                    // epoll_create1, epoll_ctl, epoll_wait, eventfd, corEventfdSignal (macOS: kqueue, a pipe)
 #include "corBase/corCo.h"                       // corCoCreate
-#include "corBase/corCoLoop.h"                   // corCoLoopEvent, corCoLoopExpire, corCoLoopResume, corCoLoopTimeoutMs, corCoLoopWait
+#include "corBase/corCoLoop.h"                   // corCoLoopEvent, corCoLoopExpire, corCoLoopResume, corCoLoopTimeoutMs, corCoLoopWait, corCoLoopCancel, corCoLoopPending
 #include "corLog/corLog.h"                       // COR_E
 
 #include "corRest/corRestWait.h"                 // corRestCoLoopInit
@@ -82,6 +82,7 @@ typedef struct AsyncLoop
   AsyncJob*        readyTail;
   AsyncKey*        keyV[KEY_BUCKETS];            // the keys with a request on its way - the loop's thread only
   bool             stopping;
+  long long        stopBy;                       // stopping: what is not finished by then (nowMs) is given up
   bool             local;                        // no thread of its own: a coroutine of an event loop (corRestClientAsyncInitLocal)
   bool             attached;                     // local: its event loop has started it (corRestClientAsyncHere)
   bool             ended;                        // its coroutine (local) or its thread has ended - nothing more is started
@@ -112,6 +113,20 @@ static int           inFlightMax = 0;
 static unsigned int  nextLoop  = 0;              // round robin over the loops
 
 static __thread bool onLocalLoop = false;        // this thread is the event loop the local sender runs on
+
+
+
+// -----------------------------------------------------------------------------
+//
+// nowMs - CLOCK_MONOTONIC in milliseconds
+//
+static long long nowMs(void)
+{
+  struct timespec ts;
+
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 
 
@@ -411,10 +426,22 @@ static void* loopThread(void* arg)
     }
 
     pthread_mutex_lock(&lP->mutex);
-    bool done = (lP->stopping == true) && (lP->outstanding == 0);
+    bool done   = (lP->stopping == true) && (lP->outstanding == 0);
+    bool giveUp = (lP->stopping == true) && (done == false) && (nowMs() >= lP->stopBy);
     pthread_mutex_unlock(&lP->mutex);
 
-    if (done == true)
+    //
+    // Time is up: those on their way fail at once, each by its own failure path, and nothing more is started - what
+    // was not is answered as failed by loopRelease
+    //
+    if (giveUp == true)
+    {
+      corCoLoopCancel();
+      while ((lP->running > 0) && (corCoLoopPending() == true))
+        corCoLoopExpire();
+    }
+
+    if ((done == true) || (giveUp == true))
       break;
   }
 
@@ -618,6 +645,26 @@ void corRestClientAsyncHere(void)
 
   onLocalLoop = true;
   corCoLoopResume(coP);                          // drains what was handed over before, then waits for its eventfd
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// corRestClientAsyncHereBusy -
+//
+bool corRestClientAsyncHereBusy(void)
+{
+  if ((onLocalLoop == false) || (loopN != 1) || (loopV[0].local == false))
+    return false;
+
+  AsyncLoop* lP = &loopV[0];
+
+  pthread_mutex_lock(&lP->mutex);
+  bool busy = (lP->ended == false) || (lP->running > 0);
+  pthread_mutex_unlock(&lP->mutex);
+
+  return busy;
 }
 
 
@@ -898,6 +945,11 @@ static void loopRelease(AsyncLoop* lP)
 // The local sender: what it holds is finished on its loop, which still runs (the caller stops the event loop after
 // this), each request with its timeout. What its loop never started - the loop stopped first - is answered here.
 //
+// Not for longer than 5 seconds: a receiver that accepts and never answers takes its whole timeout for every request,
+// and those of one key go one at a time - a queue of them held the stop for hours. What is left then is failed. The
+// local sender's are ended by its loop, when that stops: it is left running here, and the caller calls this function
+// once more, after the loop (corRestClientAsyncOn says so).
+//
 void corRestClientAsyncStop(void)
 {
   for (int ix = 0; ix < loopN; ix++)
@@ -905,6 +957,8 @@ void corRestClientAsyncStop(void)
     AsyncLoop* lP = &loopV[ix];
 
     pthread_mutex_lock(&lP->mutex);
+    if (lP->stopping == false)                   // the second call keeps the time of the first
+      lP->stopBy = nowMs() + 5000;
     lP->stopping = true;
     pthread_cond_broadcast(&lP->room);
     pthread_mutex_unlock(&lP->mutex);
@@ -919,9 +973,24 @@ void corRestClientAsyncStop(void)
     if (lP->local == true)
     {
       pthread_mutex_lock(&lP->mutex);
-      while ((lP->attached == true) && (lP->ended == false))
-        pthread_cond_wait(&lP->room, &lP->mutex);
+      while ((lP->attached == true) && (lP->ended == false) && (nowMs() < lP->stopBy))
+      {
+        struct timespec ts;
+
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 100000000;                 // a look at the time every 100 ms
+        if (ts.tv_nsec >= 1000000000)
+        {
+          ts.tv_sec  += 1;
+          ts.tv_nsec -= 1000000000;
+        }
+        pthread_cond_timedwait(&lP->room, &lP->mutex, &ts);
+      }
+      bool unfinished = (lP->attached == true) && (lP->ended == false);
       pthread_mutex_unlock(&lP->mutex);
+
+      if (unfinished == true)                    // the loop still runs them: to be called again when it has stopped
+        return;
     }
     else
     {

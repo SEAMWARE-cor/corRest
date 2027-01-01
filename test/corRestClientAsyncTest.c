@@ -324,6 +324,8 @@ static void* loopThread(void* arg)
       corCoLoopResume(corCoCreate(coSend, (void*) ix));
     coSent[0] = send_("/slow", NULL, "0");                                        // on the loop's own stack: no wait there
   }
+  else
+    loopStarted = true;
 
   while (loopEnd == false)
     loopRound();
@@ -507,6 +509,61 @@ COR_TEST(localParkedLoopLater)
   COR_CHECK(stackChanged == false);
   COR_CHECK_INT(ok, 1);
   COR_CHECK_INT(failed, 2);
+  end();
+}
+
+
+
+//
+// A receiver that takes a request and never answers, a queue of one key: each would take its whole timeout, one after the
+// other. The stop gives them 5 seconds, then the rest fails - every one of them answered
+//
+static const PeerAnswer muteV[] = { { NULL, PeerMute, "/" } };
+
+COR_TEST(stopReceiverSilent)
+{
+  port = peerStart(muteV, 1);
+  COR_CHECK_INT(corRestClientAsyncInit(1, 10, 100), 0);
+  for (int ix = 0; ix < 20; ix++)
+    send_("/", &port, NULL);
+
+  long long start = peerNowMs();
+
+  corRestClientAsyncStop();
+  COR_CHECK(peerNowMs() - start < 8000);
+  COR_CHECK(corRestClientAsyncOn() == false);
+  COR_CHECK_INT(failed, 20);
+  end();
+}
+
+
+
+//
+// The same with the local sender: its loop runs on after the 5 seconds, and ends them when it stops
+//
+COR_TEST(localStopReceiverSilent)
+{
+  pthread_t tid;
+
+  port = peerStart(muteV, 1);
+  COR_CHECK_INT(corRestClientAsyncInitLocal(10, 100), 0);
+  loopCancel = true;
+  pthread_create(&tid, NULL, loopThread, NULL);
+  while (loopStarted == false)
+    peerSleepMs(1);
+  for (int ix = 0; ix < 20; ix++)
+    send_("/", &port, NULL);
+
+  long long start = peerNowMs();
+
+  corRestClientAsyncStop();
+  COR_CHECK(peerNowMs() - start < 8000);
+  COR_CHECK(corRestClientAsyncOn() == true);
+  loopEnd = true;
+  pthread_join(tid, NULL);
+  corRestClientAsyncStop();
+  COR_CHECK(corRestClientAsyncOn() == false);
+  COR_CHECK_INT(failed, 20);
   end();
 }
 
