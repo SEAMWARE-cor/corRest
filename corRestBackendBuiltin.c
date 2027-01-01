@@ -79,7 +79,7 @@
 #include "corBase/corCo.h"                       // corCoCreate
 #include "corBase/corCoLoop.h"                   // corCoLoopResume, corCoLoopCancel, corCoLoopPending, corCoLoopExpire
 #include "corRest/corRestWait.h"                 // corRestCoLoopInit
-#include "corRest/corRestClientAsync.h"          // corRestClientAsyncHere
+#include "corRest/corRestClientAsync.h"          // corRestClientAsyncHere, corRestClientAsyncHereBusy
 #include "corRest/CorRestState.h"         // CorRestState, corRest
 #include "corRest/corRestStateInit.h"     // corRestStateInit, corRestUrlPathNormalize
 #include "corRest/corRestHooks.h"         // CorRestHook, ...
@@ -800,6 +800,7 @@ void corRestBackendResume(CorRestState* stateP)
 // (an address list, a connection) are never freed. Cancelled instead (corCoLoopCancel), every wait it is
 // in, or comes to, fails at once: it runs its failure path - a forward that failed, a notification that
 // failed - to its end, answers its request if it has one, and frees what it holds, as at any failure.
+// So do the notification sender on this loop and what it has on its way (corRestClientAsyncHereBusy).
 //
 // The workers are done by now (corRestStop drained them first). Then the connections still holding a
 // request (a response not all written) are closed - their doneCb ends the request, which may start a
@@ -811,7 +812,7 @@ static void coroutinesEnd(CorHttpServer* serverP)
 
   for (int round = 0; round < 2; round++)
   {
-    while ((coRunning > 0) && (corCoLoopPending() == true))
+    while (((coRunning > 0) || (corRestClientAsyncHereBusy() == true)) && (corCoLoopPending() == true))
       corCoLoopExpire();
 
     if (round == 0)
