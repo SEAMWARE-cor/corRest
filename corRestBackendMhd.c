@@ -439,6 +439,74 @@ static void mhdUpgradeHandler
 
 
 
+//
+// The connection memory - libmicrohttpd's per-connection pool, that holds a request's line and headers,
+// MHD's own header table and the response's headers; a body passes through it in pieces. 0: not set -
+// libmicrohttpd's own default (32 kB). MHD zeroes the whole pool at the end of every request, so its size is
+// a cost on every request (doc/performance.md, "The HTTP server's connection memory").
+//
+static size_t connectionMemory = 0;
+
+
+
+// -----------------------------------------------------------------------------
+//
+// headersFit - do the headers of the answer fit in the connection's memory, beside the request's?
+//
+// libmicrohttpd writes them into the memory the request's line and headers are still in (--httpConnectionMemory). What does
+// not fit it does not send: it closes the connection, without a word. The Link header of a page names the request's URL
+// two or three times: a URL of 4 kB is enough.
+//
+// 64: what it keeps for each header and URL parameter; 64 more for the status line and the headers it adds itself. Both measured
+// (libmicrohttpd 1.0.10), and never too much: what is refused here would not have been answered.
+//
+static bool headersFit(struct MHD_Connection* connection, CorRestKeyValue* headerV, int headers)
+{
+  const union MHD_ConnectionInfo* infoP = MHD_get_connection_info(connection, MHD_CONNECTION_INFO_REQUEST_HEADER_SIZE);
+
+  if (infoP == NULL)
+    return true;
+
+  size_t memory = (connectionMemory != 0) ? connectionMemory : 32 * 1024;
+  size_t size   = infoP->header_size + 64 * (size_t) (corRest.in.httpHeaderCount + corRest.in.uriParamCount) + 64;
+
+  for (int ix = 0; ix < headers; ix++)
+    size += strlen(headerV[ix].key) + strlen(headerV[ix].value) + 4;
+
+  return (size <= memory);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// headersTooLargeQueue - a GET whose answer's headers do not fit (headersFit): 414, and why
+//
+static enum MHD_Result headersTooLargeQueue(struct MHD_Connection* connection)
+{
+  corRestProblem(414, COR_REST_ERROR_REQUEST_LENGTH, "URI Too Long",
+                 "the headers of the answer - its Link header repeats the URL - do not fit in the connection's memory, beside the request's "
+                 "(--httpConnectionMemory): a long query fits in the body of POST /ngsi-ld/v1/entityOperations/query");
+
+  char body[1024];
+  int  size = snprintf(body, sizeof(body), "{\"type\":\"%s\",\"title\":\"%s\",\"status\":414,\"detail\":\"%s\"}",
+                       corRest.out.problemType, corRest.out.problemTitle, corRest.out.problemDetail);
+
+  struct MHD_Response* response = MHD_create_response_from_buffer(size, body, MHD_RESPMEM_MUST_COPY);
+
+  if (response == NULL)
+    return MHD_NO;
+
+  MHD_add_response_header(response, "Content-Type", "application/json");
+
+  enum MHD_Result ret = MHD_queue_response(connection, 414, response);
+  MHD_destroy_response(response);
+
+  return ret;
+}
+
+
+
 // -----------------------------------------------------------------------------
 //
 // mhdUpgradeQueue - the 101 with the headers the application set (corRest.out), for mhdUpgradeHandler
@@ -661,6 +729,18 @@ static enum MHD_Result mhdConnectionHandler
   CorRestKeyValue headerV[COR_REST_RESPONSE_HEADERS_MAX];
   int             headers = corRestResponseHeaderVBuild(headerV, COR_REST_RESPONSE_HEADERS_MAX);
 
+#if COR_WITH_STREAM
+  bool buffered = (corRest.out.streamOpenF == NULL);
+#else
+  bool buffered = true;
+#endif
+
+  if ((buffered == true) && ((corRest.in.verb == CorVerbGet) || (corRest.in.verb == CorVerbHead)) && (headersFit(connection, headerV, headers) == false))
+  {
+    MHD_destroy_response(response);
+    return headersTooLargeQueue(connection);
+  }
+
   for (int i = 0; i < headers; i++)
     MHD_add_response_header(response, headerV[i].key, headerV[i].value);
 
@@ -710,6 +790,21 @@ void corRestBackendFinish(CorRestState* stateP)
 
 // -----------------------------------------------------------------------------
 //
+// corRestBackendResume -
+//
+// The worker built the response into corRest.out; MHD sends it by re-invoking
+// the connection handler, which it does once the connection is resumed (the ITC
+// pipe wakes the polling thread).
+//
+void corRestBackendResume(CorRestState* stateP)
+{
+  MHD_resume_connection((struct MHD_Connection*) stateP->connection);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // mhdRequestCompleted - MHD callback when a request is fully handled
 //
 static void mhdRequestCompleted
@@ -731,28 +826,6 @@ static void mhdRequestCompleted
 
 
 
-// -----------------------------------------------------------------------------
-//
-// corRestBackendResume -
-//
-// The worker built the response into corRest.out; MHD sends it by re-invoking
-// the connection handler, which it does once the connection is resumed (the ITC
-// pipe wakes the polling thread).
-//
-void corRestBackendResume(CorRestState* stateP)
-{
-  MHD_resume_connection((struct MHD_Connection*) stateP->connection);
-}
-
-
-
-//
-// The connection memory - libmicrohttpd's per-connection pool, that holds a request's line and headers,
-// MHD's own header table and the response's headers; a body passes through it in pieces. 0: not set -
-// libmicrohttpd's own default (32 kB). MHD zeroes the whole pool at the end of every request, so its size is
-// a cost on every request (doc/performance.md, "The HTTP server's connection memory").
-//
-static size_t connectionMemory = 0;
 
 
 

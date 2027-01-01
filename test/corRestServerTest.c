@@ -113,10 +113,18 @@ static bool stuckS(void)
 
 static bool streamS(void);
 
+static bool linkS(void)                                                                    // an answer whose Link header names the request's URL
+{
+  corRestOutHeaderAdd("Link", corRest.in.wildcard[0]);
+  corRest.out.httpStatusCode = 200;
+  return true;
+}
+
 static CorRestServiceSimplified serviceV[] =
 {
   S(CorVerbGet,  "/get",             getS),
   S(CorVerbGet,  "/get/*",           getS),
+  S(CorVerbGet,  "/link/*",          linkS),
   S(CorVerbGet,  "/wait",            waitS),
   S(CorVerbGet,  "/stuck",           stuckS),
   S(CorVerbGet,  "/stream",          streamS),
@@ -380,6 +388,44 @@ COR_TEST(connectionMemory)
     corRestConnectionMemorySet(-1);
     corRestStop();
     free(request);
+  }
+}
+
+
+//
+// The headers of the answer do not fit beside the request's: libmicrohttpd closes the connection, so 414 is answered instead
+//
+COR_TEST(answerHeadersMemory)
+{
+  EVERY_SERVER(s)
+  {
+    static char req[16000];
+    int         answered = 0;
+
+    corRestConnectionMemorySet(12);
+    start(0);
+
+    for (int len = 1000; len <= 9000; len += 500)
+    {
+      snprintf(req, sizeof(req), "GET /link/%0*d HTTP/1.1\r\nHost: h\r\n" END, len, 7);
+
+      int status = ask(req);
+
+      if ((s == Mhd) && (status == 414))
+      {
+        COR_CHECK(has("--httpConnectionMemory"));
+        COR_CHECK(len > 5000);
+        continue;
+      }
+
+      COR_CHECK_INT(status, 200);
+      answered += 1;
+    }
+
+    COR_CHECK((answered == 17) || ((s == Mhd) && (answered >= 9)));
+    COR_CHECK((s != Mhd) || (answered < 17));
+    corRestConnectionMemorySet(-1);
+    corRestStop();
   }
 }
 
